@@ -7,6 +7,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from .detection_agent import citation_matches
+from .evidence import classify, evaluate_criteria, experience_card
 from .experience_agent import ExperienceScope
 from .pipeline import make_experience_agent, write_report
 from .submission import RfcSection, fingerprint, indexed_source, resolve_review
@@ -36,7 +37,8 @@ def _case_result(node: ElementTree.Element) -> tuple[str, str]:
     return "passed", ""
 
 
-def junit_results(path: Path, *, messages: dict[str, str] | None = None) -> tuple[dict[str, str], str]:
+def junit_results(path: Path, *, messages: dict[str, str] | None = None,
+                  observations: dict | None = None) -> tuple[dict[str, str], str]:
     data = path.read_bytes()
     root = ElementTree.fromstring(data)
     if _tag(root) not in ("testsuite", "testsuites"):
@@ -60,6 +62,13 @@ def junit_results(path: Path, *, messages: dict[str, str] | None = None) -> tupl
                 if test_id in results:
                     raise ValueError(f"Duplicate JUnit test ID in {path.name}: {test_id}")
                 status, message = _case_result(node)
+                if observations is not None and status in ("passed", "failure"):
+                    values = [prop.get("value") for group_node in node if _tag(group_node) == "properties"
+                              for prop in group_node if _tag(prop) == "property" and prop.get("name") == "observed"]
+                    if values:
+                        if len(values) != 1 or not (values[0] or "").removeprefix("-").isdecimal():
+                            raise ValueError(f"Expected one observed integer for {test_id}.")
+                        observations[test_id] = int(values[0])
                 results[test_id] = status
                 counts[status] += 1
                 if messages is not None and status in ("failure", "error"):
@@ -89,7 +98,7 @@ def check_review_files(
     run_path: Path, audit: dict, repair: dict, tested_file: Path | None = None,
 ) -> str:
     """Validate a resolved review's evidence and return the original source with its line endings."""
-    if repair["status"] not in ("pending_verification", "verification_failed", "verified"):
+    if repair["status"] not in ("pending_verification", "verification_failed", "verified", "rejected", "inconclusive"):
         raise ValueError("This review has no staged candidate.")
     submission = json.loads((run_path / "submission.json").read_bytes())
     rfc = RfcSection(**submission["rfc"])
@@ -99,17 +108,18 @@ def check_review_files(
             and scope["rule_id"] == audit["rule_id"] == rfc.rule_id
             and scope["model_version"] == audit["rfc_section_sha256"] == fingerprint(rfc.text)):
         raise ValueError("The audit and repair reports belong to different cases or RFC sections.")
-    if "finding_index" in repair:
-        position = repair["finding_index"]
-        findings = audit.get("findings", [])
-        if type(position) is not int or not 1 <= position <= len(findings):
-            raise ValueError("Invalid finding index in the repair report.")
-        finding = findings[position - 1]
-        if (finding.get("status") != "potential_deviation" or finding.get("file") != repair["file"]
-                or finding.get("problem_type") != scope["problem_type"] or not citation_matches(finding, rfc)
-                or str(finding.get("first_line")) != str(repair["line_start"])
-                or str(finding.get("last_line")) != str(repair["line_end"])):
-            raise ValueError("The staged correction does not match the selected audit finding.")
+    if "finding_index" not in repair:
+        raise ValueError("This review lacks a selected RFC finding. Start a new review.")
+    position = repair["finding_index"]
+    findings = audit.get("findings", [])
+    if type(position) is not int or not 1 <= position <= len(findings):
+        raise ValueError("Invalid finding index in the repair report.")
+    finding = findings[position - 1]
+    if (finding.get("status") != "potential_deviation" or finding.get("file") != repair["file"]
+            or finding.get("problem_type") != scope["problem_type"] or not citation_matches(finding, rfc)
+            or str(finding.get("first_line")) != str(repair["line_start"])
+            or str(finding.get("last_line")) != str(repair["line_end"])):
+        raise ValueError("The staged correction does not match the selected audit finding.")
 
     index = json.loads((run_path / "source_index.json").read_bytes())
     name = repair["file"]
@@ -133,7 +143,8 @@ def check_review_files(
     return original
 
 
-def compare_junit(baseline_junit: Path, candidate_junit: Path, target: str | list[str]) -> dict:
+def compare_junit(baseline_junit: Path, candidate_junit: Path, target: str | list[str], *,
+                  observations: tuple[dict, dict] | None = None) -> dict:
     """Compare report contents only. Source binding and archival are handled by verify_review."""
     requested = [target] if isinstance(target, str) else target
     if not isinstance(requested, list) or not requested or any(
@@ -145,9 +156,10 @@ def compare_junit(baseline_junit: Path, candidate_junit: Path, target: str | lis
     if len(targets) != len(target_set):
         raise ValueError("Duplicate target test IDs are not allowed.")
 
-    before, baseline_hash = junit_results(baseline_junit)
+    before, baseline_hash = junit_results(baseline_junit, observations=observations[0] if observations else None)
     messages = {}
-    after, candidate_hash = junit_results(candidate_junit, messages=messages)
+    after, candidate_hash = junit_results(candidate_junit, messages=messages,
+                                         observations=observations[1] if observations else None)
     baseline_errors = sorted(test_id for test_id, status in before.items() if status == "error")
     baseline_misses = [name for name in targets if before.get(name) != "failure"]
     candidate_misses = [name for name in targets if after.get(name) != "passed"]
@@ -181,6 +193,7 @@ def compare_junit(baseline_junit: Path, candidate_junit: Path, target: str | lis
         ],
         "baseline_junit_sha256": baseline_hash,
         "candidate_junit_sha256": candidate_hash,
+        "candidate_errors": [k for k, v in after.items() if v == "error"],
         "candidate_failures": [
             {"test_id": test_id[:160], "status": after[test_id], "message": messages[test_id]}
             for test_id in failures[:3]
@@ -190,17 +203,43 @@ def compare_junit(baseline_junit: Path, candidate_junit: Path, target: str | lis
 
 
 def verify_review(
-    workspace: Path, run_path: Path, tested_file: Path,
-    baseline_junit: Path, candidate_junit: Path, target: str | list[str],
+    workspace: Path, run_path: Path, tested_file: Path | None = None,
+    baseline_junit: Path | None = None, candidate_junit: Path | None = None,
+    target: str | list[str] | None = None, *, criteria: Path | dict | None = None,
 ) -> dict:
     run_path = resolve_review(workspace, run_path)
     audit = json.loads((run_path / "audit_report.json").read_bytes())
     repair = json.loads((run_path / "repair_report.json").read_bytes())
     check_review_files(run_path, audit, repair, tested_file)
-    comparison = compare_junit(baseline_junit, candidate_junit, target)
-    passed = comparison["status"] == "verified"
+    inputs = (tested_file, baseline_junit, candidate_junit, target)
+    before, after = {}, {}
+    if all(item is None for item in inputs) and criteria is None:
+        comparison = {"checks": [{"check": "paired_reports", "passed": False}], "target_tests": []}
+    elif (baseline_junit is not None and candidate_junit is None and tested_file is None
+          and isinstance(target, list) and target and criteria is None):
+        baseline, digest = junit_results(baseline_junit)
+        if len(set(target)) != len(target) or any(not t.strip() for t in target):
+            raise ValueError("Expected nonempty, unique test IDs.")
+        comparison = {
+            "target_tests": target, "baseline_junit_sha256": digest,
+            "target_results": [{"test_id": t, "baseline": baseline.get(t, "missing")} for t in target],
+            "checks": [{"check": "paired_reports", "passed": False}],
+        }
+    elif any(item is None for item in inputs):
+        raise ValueError("Supply tested file, both JUnit reports and target tests together, or only --run.")
+    else:
+        comparison = compare_junit(baseline_junit, candidate_junit, target, observations=(before, after))
+    rfc = json.loads((run_path / "submission.json").read_bytes())["rfc"]
+    spec = evaluate_criteria(criteria, rfc, audit["rule_id"], comparison["target_tests"], before, after)
+    if criteria is not None:
+        finding = audit["findings"][repair["finding_index"] - 1]
+        cited = " ".join(finding["rfc_quote"].split())
+        required = " ".join(spec["rfc_quote"].split())
+        spec["aligned"] = cited in required or required in cited
+    confirmed = spec.get("aligned", False) and bool(spec["results"]) and not spec["missing"] and all(
+        not row["baseline_met"] and row["candidate_met"] for row in spec["results"])
     verification = {
-        **comparison,
+        **comparison, "specification": spec,
         "case_id": repair["case_id"],
         "source_sha256": repair["source_sha256"],
         "candidate_sha256": repair["candidate_sha256"],
@@ -208,31 +247,20 @@ def verify_review(
             {"check": "original_source_matches", "passed": True},
             {"check": "candidate_source_matches", "passed": True},
             *comparison["checks"],
+            {"check": "specification_confirmed", "passed": confirmed},
         ],
     }
-    # 已通过的证据只读复核，避免运行目录与 SQLite 中的初次归档不一致。
+    verification["status"], verification["reason"] = classify(verification)
     if repair["status"] == "verified":
         prior = json.loads((run_path / "verification_report.json").read_bytes())
-        # 单目标历史报告没有逐项结果。仅在目标与两份报告指纹完全一致时兼容旧格式。
-        if "target_tests" not in prior and len(comparison["target_tests"]) == 1:
-            legacy = {k: v for k, v in verification.items() if k not in ("target_tests", "target_results")}
-            legacy["checks"] = [
-                {k: v for k, v in row.items() if k not in ("not_failing", "not_passing")}
-                for row in verification["checks"] if row["check"] != "baseline_suite_has_no_errors"
-            ]
-            same_evidence = prior == legacy
-        else:
-            same_evidence = prior == verification
-        if not passed or not same_evidence:
+        if verification["status"] != "verified" or prior != verification:
             raise ValueError("This candidate already has a verified archive. Start a separate review for new evidence.")
         return {**prior, "archived": False, "path": str(run_path)}
 
     repair["status"] = verification["status"]
-    # 验证通过的案例才能归档。使用过历史经验时，也会写入本次复用的反馈。
-    archived = False
-    if passed or repair.get("experience_id"):
-        scope = ExperienceScope(**repair["scope"])
-        archived = make_experience_agent(workspace).archive_project(scope, audit, repair, verification)
+    scope = ExperienceScope(**repair["scope"])
+    repair["experience_card"] = experience_card(scope, repair, verification)
+    archived = make_experience_agent(workspace).archive_project(scope, audit, repair, verification)
     write_report(run_path / "verification_report.json", verification)
     write_report(run_path / "repair_report.json", repair)
     return {**verification, "archived": archived, "path": str(run_path)}

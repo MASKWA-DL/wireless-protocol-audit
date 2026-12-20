@@ -74,17 +74,19 @@ class ProjectReviewTests(unittest.TestCase):
             before = root / "before.xml"
             after = root / "after.xml"
             before.write_text(
-                '<testsuite><testcase classname="Limits" name="positive"><failure/></testcase>'
+                '<testsuite><testcase classname="Limits" name="positive">'
+                '<properties><property name="observed" value="0"/></properties><failure/></testcase>'
                 '<testcase classname="Limits" name="control"/></testsuite>', encoding="utf-8",
             )
             after.write_text(
-                '<testsuite><testcase classname="Limits" name="positive"/></testsuite>', encoding="utf-8",
+                '<testsuite><testcase classname="Limits" name="positive"/>'
+                '<testcase classname="Limits" name="control"><failure/></testcase></testsuite>', encoding="utf-8",
             )
             with self.assertRaisesRegex(ValueError, "does not match"):
                 verify_review(workspace, path, source, before, after, "Limits::positive")
 
             failed = verify_review(workspace, path, candidate, before, after, "Limits::positive")
-            self.assertEqual(failed["status"], "verification_failed")
+            self.assertEqual(failed["status"], "rejected")
             self.assertFalse(failed["archived"])
 
             with patch.object(ModelClient, "send", side_effect=respond):
@@ -94,13 +96,18 @@ class ProjectReviewTests(unittest.TestCase):
                              "baseline_controls_preserved")
 
             after.write_text(
-                '<testsuite><testcase classname="Limits" name="positive"/>'
+                '<testsuite><testcase classname="Limits" name="positive">'
+                '<properties><property name="observed" value="1"/></properties></testcase>'
                 '<testcase classname="Limits" name="control"/></testsuite>', encoding="utf-8",
             )
-            verified = verify_review(workspace, path, candidate, before, after, "Limits::positive")
+            criteria = root / "criteria.json"
+            criteria.write_text(json.dumps({"rule_id": section.rule_id, "rfc_quote": RULE,
+                                            "targets": {"Limits::positive": {"op": "gt", "value": 0}}}))
+            args = workspace, path, candidate, before, after, "Limits::positive"
+            verified = verify_review(*args, criteria=criteria)
             self.assertEqual(verified["status"], "verified")
             self.assertTrue(verified["archived"])
-            self.assertFalse(verify_review(workspace, path, candidate, before, after, "Limits::positive")["archived"])
+            self.assertFalse(verify_review(*args, criteria=criteria)["archived"])
             self.assertEqual(ExperienceAgent(workspace / "experience.sqlite3", read_only=True).count(), 1)
 
             # A different submitted revision can now retrieve the verified summary.
@@ -115,7 +122,13 @@ class ProjectReviewTests(unittest.TestCase):
                 return result
 
             with patch.object(ModelClient, "send", side_effect=next_response):
-                review_submission(workspace, source, rfc, "3.2", "TestProtocol", ModelAgents(client))
+                second = review_submission(workspace, source, rfc, "3.2", "TestProtocol", ModelAgents(client))
+            audit = json.loads((Path(second["path"]) / "audit_report.json").read_bytes())
+            checklist = audit["evidence_checklists"]["1"][0]
+            self.assertEqual(checklist["targets"], ["Limits::positive"])
+            self.assertNotIn("lesson", checklist)
+            context = [context for tool, context in review_contexts if tool == "assess_source"][-1]
+            self.assertNotIn("shortlist", context)
             repair_inputs = [context for tool, context in review_contexts if tool == "propose_correction"]
             self.assertEqual(len(repair_inputs[-1]["shortlist"]), 1)
             self.assertIn("lesson", repair_inputs[-1]["shortlist"][0])

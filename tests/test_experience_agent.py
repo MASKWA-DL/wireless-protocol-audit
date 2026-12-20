@@ -8,6 +8,7 @@ from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 
+from protocol_audit.evidence import REQUIRED, classify, experience_card
 from protocol_audit.experience_agent import ExperienceAgent, ExperienceScope
 
 
@@ -15,12 +16,21 @@ SCOPE = ExperienceScope("TestProtocol", "rfc99999:3.2", "field_handling", sha256
 
 
 def reports(case, passed=True, used=None):
-    status = "verified" if passed else "verification_failed"
+    status = "verified" if passed else "rejected"
     revision = {"case_id": case, "status": status, "candidate_sha256": sha256(case.encode()).hexdigest()}
     audit = {"case_id": case, "protocol": SCOPE.protocol, "rule_id": SCOPE.rule_id}
     repair = {**revision, "file": "limits.c", "experience_id": used,
               "experience_summary": {"lesson": "文" * 250}}
-    verification = {**revision, "checks": [{"check": "target_passes_on_candidate", "passed": passed}]}
+    failed = {"target_passes_on_candidate", "candidate_suite_has_no_failures", "specification_confirmed"}
+    verification = {**revision, "target_tests": ["limit"],
+                    "specification": {"source": "external", "aligned": True, "missing": [],
+                                      "rule_id": SCOPE.rule_id, "rfc_quote": "Positive limits",
+                                      "sha256": sha256(b"criteria").hexdigest(), "results": [
+                        {"test_id": "limit", "baseline_met": False, "candidate_met": passed,
+                         "op": "gt", "value": 0, "baseline": 0, "candidate": int(passed)}]},
+                    "checks": [{"check": name, "passed": passed or name not in failed} for name in sorted(REQUIRED)]}
+    verification["reason"] = classify(verification)[1]
+    repair["experience_card"] = experience_card(SCOPE, repair, verification)
     return audit, repair, verification
 
 
@@ -44,7 +54,7 @@ class ExperienceAgentTests(unittest.TestCase):
         self.assertEqual(reader.search(scope=replace(SCOPE, model_version="other")), [])
         summary, = reader.search(scope=SCOPE, include_evidence=True)
         self.assertEqual(summary["lesson"], "文" * 240)
-        self.assertEqual(summary["passed_checks"], ["target_passes_on_candidate"])
+        self.assertEqual(summary["passed_checks"], sorted(REQUIRED))
         self.assertNotIn("audit_report", summary)
         self.assertNotIn("repair_report", summary)
 
@@ -59,6 +69,20 @@ class ExperienceAgentTests(unittest.TestCase):
         self.assertEqual(best["case_id"], "a")
         self.assertEqual((best["prior_uses"], best["successful_uses"]), (1, 1))
         self.assertAlmostEqual(best["score"], 2 / 3)
+        self.assertEqual(len(self.store.history("rejected")), 1)
+        self.assertEqual(len(self.store.history("verified")), 3)
+
+    def test_inconclusive_does_not_reward_or_penalize(self):
+        self.store.archive_project(SCOPE, *reports("a"))
+        audit, repair, verification = reports("b", used="a")
+        verification["specification"].update(missing=["limit"], results=[])
+        verification["status"], verification["reason"] = classify(verification)
+        repair["status"] = "inconclusive"
+        for _ in range(2):
+            self.assertFalse(self.store.archive_project(SCOPE, audit, repair, verification))
+        self.assertEqual(self.store.count(), 1)
+        self.assertEqual(len(self.store.history("inconclusive")), 1)
+        self.assertEqual(self.store.search()[0]["prior_uses"], 0)
 
     def test_non_project_rows_remain_in_existing_databases_but_cannot_be_reused(self):
         self.store.archive_project(SCOPE, *reports("a"))
@@ -80,3 +104,18 @@ class ExperienceAgentTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.store.archive_project(SCOPE, audit, repair, {**evidence, **change})
         self.assertEqual(self.store.count(), 0)
+
+    def test_archive_rechecks_values_and_excludes_legacy_rows(self):
+        audit, repair, evidence = reports("a")
+        evidence["specification"]["results"][0]["candidate"] = -1
+        with self.assertRaisesRegex(ValueError, "Observed values"):
+            self.store.archive_project(SCOPE, audit, repair, evidence)
+        self.assertEqual(self.store.history("verified"), [])
+        with closing(self.store.connect()) as db, db:
+            db.execute("""INSERT INTO experiences
+                          (case_id, sample, protocol, rule_id, problem_type, model_version,
+                           strategy, audit_report, repair_report)
+                          VALUES ('old', 'a.py', 'Test', '1', 'other', 'x', 'source-correction', '{}', '{}')""")
+        self.assertEqual(self.store.history("legacy")[0]["case_id"], "old")
+        self.assertEqual(self.store.count(), 0)
+        self.assertEqual(self.store.search(include_evidence=True), [])

@@ -54,6 +54,21 @@ IGMP = Suite(
 SUITES = {"DHCPv4": DHCP, "IGMP": IGMP}
 
 
+def _criteria(spec: Suite) -> dict:
+    # 仅将直接对应条文的测试用作规范目标，其余用例仍作为回归对照。
+    if spec is DHCP:
+        quote = "T1 defaults to (0.5 * duration_of_lease). T2 defaults to (0.875 * duration_of_lease)."
+        targets = {}
+        for period in spec.expected:
+            seconds = int(period.removesuffix("h")) * 3600
+            for field, reference in (("default_t1", seconds // 2), ("default_t2", seconds * 7 // 8)):
+                targets[f"{spec.group}.{period}::{field}"] = {"op": "eq", "value": reference}
+    else:
+        quote = "The host starts in Idle Member state for that group on every interface"
+        targets = {f"{spec.group}.{name}::idle_member": {"op": "eq", "value": 1} for name in spec.expected}
+    return {"rule_id": spec.rule_id, "rfc_quote": quote, "targets": targets}
+
+
 def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -100,6 +115,7 @@ def _junit(values: dict, path: Path, spec: Suite = DHCP) -> list[str]:
             value = actual[name]
             if type(value) is not int:
                 raise ValueError(f"Expected an integer for {group}::{name}.")
+            ET.SubElement(ET.SubElement(case, "properties"), "property", name="observed", value=str(value))
             if value != reference:
                 failures.append(f"{group}::{name}")
                 ET.SubElement(case, "failure", message=f"expected {reference}{spec.unit}, got {value}")
@@ -199,13 +215,18 @@ def run_lwip_tests(
         write_report(out / "build_report.json", report)
         if run:
             if not set(targets).issubset(report["baseline"]["failures"]):
-                raise ValueError(f"Not all targets failed on the baseline. Candidate not run. See {out}")
+                result = verify_review(workspace, run, baseline_junit=out / "baseline.xml", target=targets)
+                report.update(status=result["status"], archived=False, target_tests=targets,
+                              reason="原版未确认全部目标失败，未执行候选。")
+                write_report(out / "build_report.json", report)
+                return report
             report["candidate"] = _measure(build, out, "candidate", candidate_data, cc, spec)
             tested = build / "candidate" / spec.filename
             if _sha(tested.read_bytes()) != repair["candidate_sha256"]:
                 raise ValueError("Compiled source changed during the test.")
-            result = verify_review(workspace, run, tested, out / "baseline.xml", out / "candidate.xml", targets)
-            report.update(status=result["status"], archived=result["archived"], target_test=targets[0],
+            result = verify_review(workspace, run, tested, out / "baseline.xml", out / "candidate.xml",
+                                   targets, criteria=_criteria(spec))
+            report.update(status=result["status"], reason=result["reason"], archived=result["archived"], target_test=targets[0],
                           target_tests=targets)
             write_report(out / "build_report.json", report)
     return report

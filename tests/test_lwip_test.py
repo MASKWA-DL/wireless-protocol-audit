@@ -6,9 +6,11 @@ from pathlib import Path
 
 from protocol_audit.lwip_test import (
     CORE_FILES, DEFAULT_ARCHIVE, DEFAULT_SOURCE, EXPECTED, FIELDS,
-    _dependencies, _junit, run_lwip_tests,
+    DHCP, IGMP, ROOT, _criteria, _dependencies, _junit, run_lwip_tests,
 )
+from protocol_audit.evidence import evaluate_criteria
 from protocol_audit.project_verification import junit_results
+from protocol_audit.submission import read_section
 
 
 class LwipTestTests(unittest.TestCase):
@@ -48,3 +50,18 @@ class LwipTestTests(unittest.TestCase):
     def test_candidate_execution_requires_an_explicit_target(self):
         with self.assertRaisesRegex(ValueError, "target-test"):
             run_lwip_tests(self.root, run=self.root)
+
+    def test_native_criteria_use_measured_values_and_only_direct_targets(self):
+        section = read_section(ROOT / "inputs/rfc/rfc2131.txt", "4.4.5")
+        for suite, quote, expected in ((DHCP, section.text, 6), (IGMP, _criteria(IGMP)["rfc_quote"], 2)):
+            rules = _criteria(suite)
+            self.assertEqual(len(rules["targets"]), expected)
+            values = {name: dict(zip(suite.fields, row)) for name, row in suite.expected.items()}
+            path = self.root / "suite.xml"
+            _junit(values, path, suite)
+            measured = {}
+            junit_results(path, observations=measured)
+            result = evaluate_criteria(rules, {"text": quote}, suite.rule_id, list(rules["targets"]),
+                                       {k: 0 for k in measured}, measured)
+            self.assertEqual(len(result["results"]), expected)
+            self.assertTrue(all(not r["baseline_met"] and r["candidate_met"] for r in result["results"]))

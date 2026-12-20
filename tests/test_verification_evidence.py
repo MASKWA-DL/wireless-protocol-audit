@@ -6,7 +6,7 @@ import unittest
 from dataclasses import asdict
 from pathlib import Path
 
-from protocol_audit.experience_agent import ExperienceScope
+from protocol_audit.experience_agent import ExperienceAgent, ExperienceScope
 from protocol_audit.pipeline import write_report
 from protocol_audit.project_verification import check_review_files, junit_results, verify_review
 from protocol_audit.review import prepare_submission
@@ -54,10 +54,55 @@ class VerificationEvidenceTests(unittest.TestCase):
         self.before = root / "before.xml"
         self.after = root / "after.xml"
 
-    def verify(self, before=FAIL + CONTROL, after=TARGET + CONTROL):
+    def verify(self, before=FAIL + CONTROL, after=TARGET + CONTROL, *, criteria=None):
         for path, cases in ((self.before, before), (self.after, after)):
             path.write_text(f"<testsuite>{cases}</testsuite>", encoding="utf-8")
-        return verify_review(self.workspace, self.run_path, self.candidate, self.before, self.after, "target")
+        return verify_review(self.workspace, self.run_path, self.candidate, self.before, self.after,
+                             "target", criteria=criteria)
+
+    def measured(self, old=0, new=1, extra="", quote="The limit must be positive."):
+        def observed(n):
+            return f'<properties><property name="observed" value="{n}"/></properties>'
+        path = self.workspace / "criteria.json"
+        write_report(path, {"rule_id": "rfc99999:1.2", "rfc_quote": quote,
+                            "targets": {"target": {"op": "gt", "value": 0}}})
+        return self.verify(FAIL.replace("<failure/>", observed(old) + "<failure/>") + CONTROL + extra,
+                           TARGET.replace("/>", ">" + observed(new) + "</testcase>") + CONTROL + extra,
+                           criteria=path)
+
+    def test_ungraded_then_rejected_then_verified(self):
+        self.assertEqual(verify_review(self.workspace, self.run_path)["status"], "inconclusive")
+        self.assertEqual(self.verify()["status"], "inconclusive")
+        self.assertEqual(self.measured(old=2)["status"], "inconclusive")
+        rejected = self.measured(new=-1)
+        self.assertEqual(rejected["status"], "rejected")
+        self.assertFalse(rejected["archived"])
+        db = ExperienceAgent(self.workspace / "experience.sqlite3", read_only=True)
+        self.assertEqual(db.count(), 0)
+        self.assertEqual(len(db.history("inconclusive")), 3)
+        self.assertEqual(db.history("rejected")[0]["card"]["observations"][0]["candidate"], -1)
+        self.assertTrue(self.measured(new=9)["archived"])
+        self.assertEqual(db.count(), 1)
+        self.assertEqual(db.search(include_evidence=True)[0]["verified_targets"], ["target"])
+
+    def test_invalid_quote_and_measurements_cannot_enter_library(self):
+        with self.assertRaisesRegex(ValueError, "quote"):
+            self.measured(quote="Unrelated statement")
+        with self.assertRaisesRegex(ValueError, "observed"):
+            self.measured(new="NaN")
+        self.assertFalse((self.workspace / "experience.sqlite3").exists())
+
+    def test_unrelated_quote_from_same_section_is_not_enough(self):
+        result = self.measured(quote="1.2 Limits")
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertFalse(result["specification"]["aligned"])
+
+    def test_baseline_only_does_not_confirm_or_reject(self):
+        self.before.write_text(f"<testsuite>{TARGET}{CONTROL}</testsuite>", encoding="utf-8")
+        result = verify_review(self.workspace, self.run_path, baseline_junit=self.before, target=["target"])
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertEqual(result["target_results"][0]["baseline"], "passed")
+        self.assertFalse(result["archived"])
 
     def test_rejects_original_candidate_or_patch_drift_before_archiving(self):
         for path in (self.source, self.candidate, self.patch):
@@ -103,16 +148,16 @@ class VerificationEvidenceTests(unittest.TestCase):
         ):
             with self.subTest(before=before, after=after):
                 result = self.verify(before, after)
-                self.assertEqual(result["status"], "verification_failed")
+                self.assertEqual(result["status"], "inconclusive")
                 self.assertFalse(result["archived"])
                 self.assertIn(failed_check, [row["check"] for row in result["checks"] if not row["passed"]])
-        self.assertFalse((self.workspace / "experience.sqlite3").exists())
+        self.assertEqual(ExperienceAgent(self.workspace / "experience.sqlite3", read_only=True).count(), 0)
 
     def test_failure_feedback_is_bounded_and_prioritizes_the_target(self):
         failures = "".join(f'<testcase name="{i}"><error>test {i} failed</error></testcase>' for i in range(4))
         target = FAIL.replace("<failure/>", '<failure message="' + "x" * 500 + '"/>')
         result = self.verify(FAIL + CONTROL + failures, target + CONTROL + failures)
-        self.assertEqual(result["status"], "verification_failed")
+        self.assertEqual(result["status"], "inconclusive")
         details = result["candidate_failures"]
         self.assertEqual(len(details), 3)
         self.assertEqual(details[0], {"test_id": "target", "status": "failure", "message": "x" * 240})
@@ -120,11 +165,12 @@ class VerificationEvidenceTests(unittest.TestCase):
 
     def test_verified_evidence_cannot_be_replaced_even_by_another_pass(self):
         skipped = '<testcase name="optional"><skipped/></testcase>'
-        reports = (FAIL + CONTROL + skipped, TARGET + CONTROL + skipped)
-        self.assertTrue(self.verify(*reports)["archived"])
+        self.assertTrue(self.measured(extra=skipped)["archived"])
         saved = self.run_path / "verification_report.json"
         evidence = json.loads(saved.read_bytes())
-        self.assertFalse(self.verify(*reports)["archived"])
+        self.assertFalse(self.measured(extra=skipped)["archived"])
+        with self.assertRaisesRegex(ValueError, "already has a verified archive"):
+            self.measured(new=2, extra=skipped)
         for changed in (TARGET + CONTROL, FAIL + CONTROL):
             with self.assertRaisesRegex(ValueError, "already has a verified archive"):
                 self.verify(after=changed)

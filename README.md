@@ -1,8 +1,24 @@
 # 无线网络协议实现审计与闭环修复
 
-输入自己的 Python 或 C/C++ 源码、RFC 纯文本文件、协议名称和要核查的章节。索引 Agent 筛选相关源码片段，检测 Agent 给出条款与行号证据，修复 Agent 生成候选补丁，经验库管理模块在回归验证通过后配对归档。
+输入自己的 Python 或 C/C++ 源码、RFC 纯文本文件、协议名称和要核查的章节。索引 Agent 筛选相关源码片段，检测 Agent 给出条款与行号证据，修复 Agent 生成候选补丁，经验库管理模块在规范判据与回归核验同时通过后归档。
 
 项目使用 Python 3.10 及以上版本。下列命令在仓库根目录执行。使用 `--output <工作区>` 时请放在子命令之前，后续命令使用同一工作区。默认输出到 `results/project`。
+
+## 双层经验库与规则库
+
+在项目根目录运行 `python -m tools.memory_demo`，可离线查看规则从候选到生效、角色评分分开更新和容量置换实验。脚本在独立的 `results/drem-*/` 下生成 `report.md`、`report.json` 和 SQLite 演示库。详见[经验库实现与实验说明](docs/DREM.md)。
+
+```powershell
+python -m protocol_audit memory stats
+python -m protocol_audit memory configure --experiences 100 --rules 20
+python -m protocol_audit memory rules
+python -m protocol_audit memory roles
+python -m protocol_audit memory events
+```
+
+## 离线演示经验入库
+
+在包含 `protocol_audit` 的目录运行 `python -m tools.evidence_demo`。演示使用虚构条款“结果必须为正”、两个整数和模拟的审计报告，无需联网、编译器或模型。三次试验的原值均为 0，对照值保持 42。候选值 3 缺少独立判据，记录为待核验；候选值 −1 未通过断言，记录为拒绝；候选值 7 同时通过判据与回归，正式经验增加到 1 条。每次演示使用独立的 `results/evidence-demo-*/`，不会混入正式库。最后一行会打印查询该库的命令。
 
 ## 克隆后使用
 
@@ -40,7 +56,7 @@ python -m protocol_audit check --protocol BFD
 | RIPng | 2080 | 25–26 | 端口、请求和响应类型 |
 | NHRP | 2332 | 27–36 | 版本、解析请求和响应类型 |
 | DHCPv4 | 2131 | 37–40 | 操作码、端口，另有 15 项 ACK 计时检查 |
-| IGMP | 2236 | 41–47 | 消息类型，另有两个接口的初始成员状态检查与 6 项运行对照 |
+| IGMP | 2236 | 41–47 | 消息类型，另有两个接口的初始成员状态检查与 8 项运行检查 |
 
 **检查范围**。19 项常量检查只识别头文件中唯一的整数字面量声明，不展开宏表达式或推断条件编译结果。引文、声明行号、预期值、实测值及指纹保存在 `report.json`。要核对本地源码树，在单个协议后加 `--checkout '<实现仓库根目录>'`，此模式不会执行源码。FRRouting 四个协议目前未接入本机拓扑测试。
 
@@ -110,7 +126,7 @@ python -m protocol_audit review --source '.\inputs\lwip\dhcp.c' --rfc '.\inputs\
 - `repair_report.json` 记录候选方案和采用的经验。有可局部修改的发现时，输出 `candidate.patch` 和 `candidate/` 下的候选文件，状态为 `pending_verification`。可以在源码副本里审阅这个补丁。
 - `agent_trace.json` 记录本次模型调用及结构化结果。
 
-检索默认最多取 3 条经验。先按协议、章节、缺陷类型和 RFC 节正文指纹筛选，再结合历史回归反馈排序。只取摘要用于本次修复。用 `--top-k 0` 关闭检索，或用 `--top-k 1` 至 `--top-k 10` 指定上限。
+每个角色默认共取至多 3 条经验和规则。按协议、章节、问题类型、RFC 正文指纹及引文筛选，再根据各角色的历史反馈排序和去重。复核清单在初始判断之后生成，修复阶段可取历史摘要和已生效的测试规律。用 `--top-k 0` 关闭检索，或用 `--top-k 1` 至 `--top-k 10` 指定上限。
 
 ### 从已完成的审计继续修复
 
@@ -122,7 +138,19 @@ python -m protocol_audit repair --run '<审计目录>' --finding '<发现编号>
 
 修复 Agent 只替换引用范围，保留原始文件和已有报告。替换代码上限为 24 行、4,096 个字符。候选文件未经行为验证时保持 `pending_verification`。证据不足、改动过大、语法检查失败或重复提交已失败的候选时，查看 `repair_report.json` 的 `reason`。只有 Python 候选在暂存前进行语法检查，C/C++ 需要编译验证。
 
-## 3. 回归验证与入库
+## 3. 无标准补丁时的核验与入库
+
+核验器检查候选是否满足预先规定的行为要求，无需知道修复后的源码应该如何编写。测试方应在查看候选前确定规范判据、目标用例与正常对照。模型草拟的经验摘要只作备注，不参与判定。
+
+| 结果 | 解释 | 对经验库的影响 |
+| --- | --- | --- |
+| `verified` | 原版违反指定属性，候选满足该属性，回归与文件核对通过 | 可供后续检索，若采用历史经验则记成功 |
+| `inconclusive` | 缺少目标判据、实测值、可比报告或正常对照，或存在执行错误 | 仅留痕，不更新评分，补齐证据后可再次核验 |
+| `rejected` | 在可比较的报告中候选断言失败，或候选实测值违反已对齐的判据 | 保留失败证据，不加入正式库，若采用历史经验则记失败 |
+
+文件变动、非法输入及构建异常仍作为操作错误单独报告。一次通过仅覆盖所列用例与约束。系统无法证明外部测试由谁执行、判据是否已在修复前确定，或自然语言到判据的翻译是否正确。实验报告应说明这些信任假设。
+
+每次核验输出 `verification_report.json`，并在 `repair_report.json` 中生成 `experience_card`。卡片记录协议、章节、问题类型、引文、目标、两版实测值、未满足项、判定原因与适用范围。SQLite 的 `decisions` 按证据指纹去重，保留各轮历史。只有已核验的正式经验进入检索。排序仍使用（成功复用案例数 + 1）/（有明确反馈的复用案例数 + 2），同一经验与案例组合以最后一次明确反馈为准。旧版经验保留供查阅，需重新审阅核验后才能参与新版检索。
 
 ### lwIP 计时和成员状态测试
 
@@ -136,26 +164,71 @@ python -m protocol_audit lwip-test --run '<候选所在的运行目录>' --targe
 
 命令核对原始版本、补丁和候选后重跑基线。若目标未在原版失败，停止验证，不执行候选或写入经验。若目标失败，再用相同编译参数和测试编译候选，记录两份 JUnit、构建日志和指纹，自动执行验收。输出保存在该运行目录的 `lwip-tests/` 下。
 
+内置测试会自动把整数观测值写进 JUnit，并提供对应判据。DHCPv4 只把默认 T1、T2 的 6 项固定参考值用于规范判定，IGMP 只把两个接口的 `idle_member` 作为规范目标。其余项可作回归对照，单独作为目标时证据不足。DHCPv4 的精确等值适用于这里的确定性测试场景，不能用于判定所有允许随机偏移的实现。
+
 ### 其他项目测试
 
 由受信任的项目测试工具在原版与候选版上分别运行同一套用例，输出两份 JUnit XML。选取原版确实失败的 `classname::name`。外部报告的来源和执行环境由测试方负责。
 
+例如虚构规范 `rfc99999:1.2` 要求值为正。测试方独立编写 `criteria.json`，目标 ID 与 JUnit 对应。支持整数比较 `eq`、`gt`、`ge`、`lt`、`le`，不执行用户提供的表达式。引文必须出自相应章节，且与所选审计引文相同或互相包含，比较时忽略空白差异。
+
+```json
+{
+  "rule_id": "rfc99999:1.2",
+  "rfc_quote": "The limit must be positive.",
+  "targets": {"limit": {"op": "gt", "value": 0}}
+}
+```
+
+两版报告的目标用例都应提供 `observed` 整数属性。以下是候选报告示例。原版报告目标观测值为 0，带有 `<failure/>`，对照保持通过。
+
+```xml
+<testsuite>
+  <testcase name="limit">
+    <properties><property name="observed" value="7"/></properties>
+  </testcase>
+  <testcase name="control"/>
+</testsuite>
+```
+
+尚无测试时可执行 `python -m protocol_audit verify --run '<候选所在的运行目录>'` 登记为待核验。仅提交普通 JUnit 时，即使全部回归通过也不能进入正式库。证据齐全时执行以下命令。
+
 ```powershell
-python -m protocol_audit verify --run '<候选所在的运行目录>' --tested-file '<参测候选文件>' --baseline-junit '.\baseline.xml' --candidate-junit '.\candidate.xml' --target-test '<基线失败用例 ID>'
+python -m protocol_audit verify --run '<候选所在的运行目录>' --tested-file '<参测候选文件>' --baseline-junit '.\baseline.xml' --candidate-junit '.\candidate.xml' --target-test 'limit' --criteria '.\criteria.json'
 ```
 
 两版的用例 ID 集合须一致，不能新增跳过。`verify` 和 `lwip-test` 可重复使用 `--target-test` 指定多个目标。所有目标都必须从 `failure` 变为通过，原版无执行错误且至少有一个通过的正常对照，全部正常对照继续通过，候选无失败或错误。结果写入 `verification_report.json`。通过后保存到 SQLite，已归档的证据不能被另一份报告覆盖。
 
+### 检验 Agent 读取经验库和规则库
+
+完成一次核验后，可用已有的模型配置复核证据是否齐全。下面的命令只读该案例已有的核验记录和 `review` 视图，另存一份意见。使用自定义工作区时，仍需在子命令前指定相同的 `--output`。
+
+```powershell
+python -m protocol_audit review-evidence --run '<已有 verification_report.json 的审计目录>'
+```
+
+也可在原来的 `verify` 或带 `--run` 的 `lwip-test` 命令末尾加 `--review-agent`。省略此选项时核验保持离线。显式启用时会把检索过的记忆 ID、类型、测试目标、所需字段及本次证据字段的可用情况发给已配置的模型服务。源码、补丁、修复摘要、具体实测值、测试日志与最终结论不进入该请求。
+
+报告位于审计目录中的 `review_agent_report.json`。查看 `review_memory` 可确认读取了哪些经验和规则，`opinion.memory_id` 是模型引用的条目，空字符串表示未引用。没有匹配项或此前设置了 `--top-k 0` 时，模型只检查本次证据。复核不重复累计访问或反馈。
+
+模型返回的 `complete`、`incomplete`、`uncertain` 仅描述证据完整性。即使测试明确失败，证据也可能齐全。模型意见不会改写独立判定、入库或评分。模型不可用时联动命令保留原核验退出码和结果，单独运行 `review-evidence` 会返回退出码 2。
+
 ### 失败重试与查询
 
-`revise` 读取匹配的失败报告、补丁和最多 3 条候选失败摘要，再生成独立候选。新一轮沿用同一组测试。构建环境失败或报告损坏时，先解决构建或报告问题。
+`revise` 用于 `rejected` 或旧版 `verification_failed`，读取匹配的失败报告、补丁和最多 3 条候选失败摘要，再生成独立候选。新一轮沿用同一组测试。构建环境失败或报告损坏时，先解决构建或报告问题。
 
 ```powershell
 python -m protocol_audit revise --run '<验证失败的运行目录>'
 python -m protocol_audit library --count
 python -m protocol_audit library
+python -m protocol_audit library --status verified
+python -m protocol_audit library --status inconclusive
+python -m protocol_audit library --status rejected
+python -m protocol_audit library --status legacy
 python -m unittest discover -s tests -v
 ```
+
+`library --count` 统计当前活跃的正式案例。加上 `--status` 则统计对应的历史记录，之后已补齐证据的案例也保留此前的待核验记录。正式案例总数见 `memory stats` 的 `experience.total`。
 
 命令退出码 0 表示命令完成，修复进度以 `repair_status` 为准。退出码 1 表示基线有失败或验证未通过，2 表示输入、构建、模型或存储出错。
 

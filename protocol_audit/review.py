@@ -7,12 +7,13 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .detection_agent import inspect_window
+from .experience_agent import ExperienceAgent
 from .index_agent import select_window
 from .model_agents import ModelAgents
 from .model_client import ModelError
 from .pipeline import DEFAULT_EXPERIENCE_LIMIT, write_report
 from .project_verification import check_review_files
-from .repair_agent import draft_repair, select_finding
+from .repair_agent import draft_repair, memory_identity, select_finding
 from .submission import (
     RfcSection, SourceWindow, build_review_index, fingerprint, indexed_source,
     read_section, read_sources, resolve_review,
@@ -55,6 +56,16 @@ def _trace(agents: ModelAgents, run: Path):
         write_report(run / "agent_trace.json", agents.report())
 
 
+def _checklist(workspace, protocol, rfc, finding, source, top_k):
+    # Generate a separate post-review checklist. It never changes the initial assessment.
+    path = workspace / "experience.sqlite3"
+    if not top_k or not path.is_file():
+        return []
+    store = ExperienceAgent(path)
+    scope, case, digest = memory_identity(protocol, rfc, finding, source)
+    return store.recall("review", scope, case, digest, finding["rfc_quote"], top_k)
+
+
 def _repair(
     workspace: Path, run: Path, audit: dict, number: int, source: str, rfc: RfcSection,
     agents: ModelAgents, top_k: int, previous: dict | None = None,
@@ -62,6 +73,7 @@ def _repair(
     finding = audit["findings"][number - 1]
     repair = draft_repair(workspace, run, audit["protocol"], rfc, finding, source,
                           number, agents, top_k, previous_attempt=previous)
+    repair["evidence_checklist"] = audit.get("evidence_checklists", {}).get(str(number), [])
     write_report(run / "audit_report.json", {**audit, "case_id": repair["case_id"]})
     write_report(run / "repair_report.json", repair)
     return {"repair_status": repair["status"], "finding_index": number, "reason": repair["reason"]}
@@ -86,6 +98,10 @@ def review_submission(
             "rfc_source_line": rfc.line, "rfc_section_sha256": fingerprint(rfc.text),
             "coverage": {"indexed_windows": total, "reviewed_windows": len(findings)},
             "findings": findings,
+            "evidence_checklists": {
+                str(i): _checklist(workspace, protocol, rfc, row, sources[row["file"]], top_k)
+                for i, row in enumerate(findings, 1) if row["status"] == "potential_deviation"
+            },
         }
         # 先落盘审计证据，修复模型调用中断后可以从当前目录恢复。
         write_report(run / "audit_report.json", audit)
@@ -104,7 +120,7 @@ def review_submission(
 
 def _failed_attempt(prior: Path, rejected: dict) -> dict:
     evidence = json.loads((prior / "verification_report.json").read_bytes())
-    if (rejected["status"] != "verification_failed" or evidence["status"] != "verification_failed"
+    if (rejected["status"] not in ("verification_failed", "rejected") or evidence["status"] != rejected["status"]
             or evidence["case_id"] != rejected["case_id"]
             or evidence.get("source_sha256", rejected["source_sha256"]) != rejected["source_sha256"]
             or evidence["candidate_sha256"] != rejected["candidate_sha256"]):
@@ -164,6 +180,9 @@ def repair_review(
     write_report(run / "submission.json", {**submission, "previous_review": str(prior)})
     write_report(run / "source_index.json", index)
     audit.pop("case_id", None)
+    audit["evidence_checklists"] = {
+        str(number): _checklist(workspace, audit["protocol"], rfc, audit["findings"][number-1], source, top_k)
+    }
     write_report(run / "audit_report.json", audit)
     with _trace(agents, run):
         result = _repair(workspace, run, audit, number, source, rfc, agents, top_k, previous)

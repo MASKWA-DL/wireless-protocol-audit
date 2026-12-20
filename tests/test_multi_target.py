@@ -18,6 +18,8 @@ def suite(path, **statuses):
     root = ET.Element("testsuite")
     for name, status in statuses.items():
         case = ET.SubElement(root, "testcase", classname="Parser", name=name)
+        ET.SubElement(ET.SubElement(case, "properties"), "property",
+                      name="observed", value="1" if status == "passed" else "0")
         if status != "passed":
             ET.SubElement(case, status, message=name)
     ET.ElementTree(root).write(path, encoding="utf-8")
@@ -121,10 +123,16 @@ class MultiTargetTests(unittest.TestCase):
         suite(self.before, first="failure", second="passed", control="passed")
         self.assertFalse(verify_review(*args, self.targets)["archived"])
         library = self.root / "experience.sqlite3"
-        self.assertFalse(library.exists())
+        self.assertEqual(ExperienceAgent(library, read_only=True).count(), 0)
         suite(self.before, first="failure", second="failure", control="passed")
-        self.assertTrue(verify_review(*args, self.targets)["archived"])
-        self.assertFalse(verify_review(*args, self.targets)["archived"])
+        path = self.root / "criteria.json"
+        for targets in (self.targets[:1], self.targets):
+            write_report(path, {"rule_id": rfc.rule_id, "rfc_quote": "Positive values only.",
+                                "targets": {t: {"op": "gt", "value": 0} for t in targets}})
+            result = verify_review(*args, self.targets, criteria=path)
+            self.assertEqual(result["status"], "verified" if len(targets) == 2 else "inconclusive")
+            self.assertEqual(result["archived"], len(targets) == 2)
+        self.assertFalse(verify_review(*args, self.targets, criteria=path)["archived"])
         self.assertEqual(ExperienceAgent(library, read_only=True).count(), 1)
         saved = json.loads((run / "verification_report.json").read_bytes())
         self.assertEqual(saved["target_tests"], self.targets)

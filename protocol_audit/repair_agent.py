@@ -6,7 +6,7 @@ from difflib import unified_diff
 from pathlib import Path
 
 from .detection_agent import citation_matches
-from .experience_agent import ExperienceAgent, ExperienceScope
+from .experience_agent import PROJECT_STRATEGY, ExperienceAgent, ExperienceScope
 from .model_agents import ModelAgents, STRING, choice
 from .model_client import ModelError
 from .submission import RfcSection, fingerprint
@@ -78,6 +78,14 @@ def _stage_candidate(run_path: Path, result: dict, lines: list[str], block: str,
     }
 
 
+def memory_identity(protocol, rfc, finding, source):
+    scope = ExperienceScope(protocol, rfc.rule_id, finding["problem_type"], fingerprint(rfc.text))
+    digest = fingerprint(source)
+    first, last = int(finding["first_line"]), int(finding["last_line"])
+    case = fingerprint(f"{PROJECT_STRATEGY}:{scope}:{finding['file']}:{digest}:{first}:{last}")
+    return scope, case, digest
+
+
 def draft_repair(
     workspace: Path, run_path: Path, protocol: str, rfc: RfcSection,
     finding: dict, source: str, finding_index: int, agents: ModelAgents, top_k: int,
@@ -88,9 +96,7 @@ def draft_repair(
     lines = source.splitlines(keepends=True)
     if finding["status"] != "potential_deviation" or last > len(lines) or not citation_matches(finding, rfc):
         raise ValueError("Cannot repair a finding without a matching source range and RFC quote.")
-    scope = ExperienceScope(protocol, rfc.rule_id, finding["problem_type"], fingerprint(rfc.text))
-    source_hash = fingerprint(source)
-    case_id = fingerprint(f"{scope}:{file}:{source_hash}:{first}:{last}")
+    scope, case_id, source_hash = memory_identity(protocol, rfc, finding, source)
     result = {
         "case_id": case_id, "finding_index": finding_index,
         "scope": asdict(scope), "file": file, "line_start": first, "line_end": last,
@@ -101,17 +107,20 @@ def draft_repair(
         return {**result, "reason": "The cited range needs a smaller, reviewed change."}
 
     library = workspace / "experience.sqlite3"
+    result["matching_rules"] = []
     if top_k and library.is_file():
-        result["matching_experiences"] = ExperienceAgent(library, read_only=True).search(
-            case_id, limit=top_k, scope=scope, include_evidence=True,
-        )
+        store = ExperienceAgent(library)
+        args = scope, case_id, source_hash, finding["rfc_quote"], top_k
+        memories = store.recall("repair", *args)
+        result["matching_experiences"] = [m for m in memories if m["layer"] == "experience"]
+        result["matching_rules"] = [m for m in memories if m["layer"] == "rule"]
     shortlist = result["matching_experiences"]
     block = "".join(lines[first - 1:last])
     context = {
         "protocol": protocol, "rfc": rfc.model_context(), "finding": finding,
         "before": "".join(lines[max(0, first - 1 - CONTEXT_LINES):first - 1])[-2400:],
         "block": block, "after": "".join(lines[last:last + CONTEXT_LINES])[:2400],
-        "shortlist": shortlist,
+        "shortlist": shortlist, "historical_test_patterns": result["matching_rules"],
     }
     if previous_attempt is not None:
         result["rejected_candidates"] = [
@@ -123,11 +132,12 @@ def draft_repair(
         "repair",
         "Correct only the cited block for this RFC requirement. Return raw replacement source with "
         f"indentation, at most {MAX_REPLACEMENT_LINES} lines. Do not repeat the context or a failed fix. "
-        "Use needs_review if the evidence is insufficient. Select an experience ID only if applied.",
+        "Use needs_review if the evidence is insufficient. Historical test patterns are observations only, "
+        "never requirements. Select one experience or pattern ID only if applied.",
         context, "propose_correction",
         {"decision": choice(["candidate", "needs_review"]),
          "replacement": {"type": "string", "maxLength": MAX_REPLACEMENT_CHARS}, "reason": STRING,
-         "experience_id": choice([""] + [item["case_id"] for item in shortlist])},
+         "experience_id": choice([""] + [item["id"] for item in shortlist + result["matching_rules"]])},
     )
     result["reason"] = suggestion["reason"]
     if suggestion["decision"] == "needs_review":
@@ -136,7 +146,12 @@ def draft_repair(
         result.update(_stage_candidate(run_path, result, lines, block, suggestion["replacement"]))
     except ValueError as error:
         return {**result, "reason": str(error)}
-    result["experience_id"] = suggestion["experience_id"] or None
+    selected = suggestion["experience_id"]
+    result["experience_id"] = None
+    if selected:
+        store.adopt("repair", selected, case_id)
+        field = "memory_rule_id" if selected in {r["id"] for r in result["matching_rules"]} else "experience_id"
+        result[field] = selected
     try:
         result["experience_summary"] = agents.decide(
             "experience", "Draft a short proposed lesson, conditional on the regression tests passing.",
