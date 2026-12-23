@@ -101,7 +101,7 @@ def draft_repair(
         "case_id": case_id, "finding_index": finding_index,
         "scope": asdict(scope), "file": file, "line_start": first, "line_end": last,
         "status": "needs_review", "source_sha256": source_hash, "retrieval_limit": top_k,
-        "matching_experiences": [], "rejected_candidates": [],
+        "matching_experiences": [], "rejected_candidates": [], "confidence": None,
     }
     if last - first + 1 > MAX_PATCH_LINES:
         return {**result, "reason": "The cited range needs a smaller, reviewed change."}

@@ -14,7 +14,7 @@ from .lwip_test import DEFAULT_ARCHIVE, SUITES, run_lwip_tests
 from .model_agents import ModelAgents
 from .model_client import ModelClient, ModelError
 from .pipeline import DEFAULT_EXPERIENCE_LIMIT
-from .project_verification import verify_review
+from .project_verification import human_review, pending_reviews, verify_review
 from .review import prepare_submission, repair_review, review_submission, revise_review
 from .review_agent import review_evidence
 
@@ -71,6 +71,11 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--review-agent", action="store_true",
                              help="ask the configured model to review evidence completeness after verification")
     advisory = commands.add_parser("review-evidence", help="review an existing verification with the model")
+    manual = commands.add_parser("human-review", help="list pending repairs, inspect one, or record a human decision")
+    manual.add_argument("--run", type=Path, help="run directory to inspect or decide")
+    manual.add_argument("--decision", choices=("approved", "declined"))
+    manual.add_argument("--reviewer", default="")
+    manual.add_argument("--reason", default="")
     advisory.add_argument("--run", type=Path, required=True, help="review directory containing verification_report.json")
     memory = commands.add_parser("memory", help="configure or inspect role-aware memory")
     memory.add_argument("view", choices=("stats", "rules", "roles", "events", "configure"), nargs="?", default="stats")
@@ -84,6 +89,15 @@ def main(argv: list[str] | None = None) -> int:
 
     workspace = args.output.resolve()
     try:
+        if args.command == "human-review":
+            if args.decision and not (args.run and args.reviewer.strip() and args.reason.strip()):
+                parser.error("A decision requires --run, --reviewer and --reason")
+            if not args.decision and (args.reviewer or args.reason):
+                parser.error("Provide --decision to record a human review")
+            data = (human_review(workspace, args.run, args.decision, args.reviewer, args.reason)
+                    if args.run else pending_reviews(workspace))
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            return 0
         if args.command == "review-evidence":
             result = review_evidence(workspace, args.run)
             print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -142,6 +156,8 @@ def main(argv: list[str] | None = None) -> int:
             except (KeyError, TypeError, ValueError, OSError, sqlite3.Error) as error:
                 result["review_agent"] = {"status": "unavailable", "error": str(error)}
         print(json.dumps(result, ensure_ascii=False, indent=2))
+        if result.get("human_review", {}).get("state") in ("pending", "declined"):
+            return 1
         if result.get("status") == "runtime_error":
             return 2
         # 退出码 1 表示回归验证未通过。输入无效、文件读取或模型调用出错时返回 2。

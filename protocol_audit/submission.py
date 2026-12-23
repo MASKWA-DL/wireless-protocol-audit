@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .index_agent import python_functions
+from .source_segments import source_segments
 
 # 目录扫描只纳入支持的源码扩展名，并排除常见的构建、缓存和结果目录。
 SOURCE_SUFFIXES = {".py", ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"}
@@ -18,10 +19,6 @@ RFC_ID = re.compile(r"(?:Request for Comments:\s*|\bRFC[ -]?)(\d+)", re.IGNORECA
 MAX_FILE_SIZE = 1_000_000
 MAX_SOURCE_FILES = 300
 MAX_SECTION_SIZE = 16_000
-# 每段最多 76 行，每 60 行开始新片段，重叠部分保留切分边缘的上下文。
-WINDOW_LINES = 76
-WINDOW_STEP = 60
-MAX_WINDOW_CHARS = 14_000
 
 
 def fingerprint(text: str) -> str:
@@ -139,28 +136,28 @@ def build_review_index(sources: dict[str, str], rfc: RfcSection, protocol: str) 
     for file, source in sources.items():
         lines = source.splitlines()
         file_data = {"file": file, "lines": len(lines), "source_sha256": fingerprint(source)}
-        # Python 额外提取函数索引。解析失败的文件仍可按文本生成片段。
+        # Python AST 仅用于补充函数元数据，三种语言的切分统一由语法索引负责。
         if Path(file).suffix.lower() == ".py":
             try:
                 file_data["functions"] = python_functions(file, source)
-            except SyntaxError:
+            except (SyntaxError, RecursionError):
                 file_data["parse_status"] = "unparsed"
+        info, ranges = source_segments(file, lines)
+        file_data.update(info)
+        file_data["segments"] = []
         inventory.append(file_data)
 
-        # 按固定步长切片。每个词最多计 4 次，避免重复出现的词主导排序。
-        for start in range(0, len(lines), WINDOW_STEP):
-            end = min(start + WINDOW_LINES, len(lines))
+        # 范围按源文件顺序记录，排序与原有词频评分逻辑保持独立。
+        for start, end, kind in ranges:
             snippet = "\n".join(lines[start:end])
-            matches = Counter(word for word in terms(file + " " + snippet) if word in words)
-            score = sum(min(value, 4) * (3 if word in key_terms else 1) for word, value in matches.items())
             if not snippet.strip():
                 continue
-            if len(snippet) > MAX_WINDOW_CHARS:
-                raise ValueError(f"Review a smaller excerpt of {file}, starting near line {start + 1}.")
+            matches = Counter(word for word in terms(file + " " + snippet) if word in words)
+            score = sum(min(value, 4) * (3 if word in key_terms else 1) for word, value in matches.items())
             hints = tuple(word for word, _ in matches.most_common(8))
-            windows.append(SourceWindow(f"w{len(windows) + 1}", file, start + 1, end, score, hints))
-            if end == len(lines):
-                break
+            window = SourceWindow(f"w{len(windows) + 1}", file, start + 1, end, score, hints)
+            windows.append(window)
+            file_data["segments"].append({"id": window.id, "start": window.start, "end": end, "kind": kind})
 
     # 先按相关性降序排列，同分时按文件与起始行排序，保持候选顺序稳定。
     return {"files": inventory, "windows": len(windows)}, sorted(windows, key=lambda w: (-w.score, w.file, w.start))

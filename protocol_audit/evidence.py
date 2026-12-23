@@ -91,6 +91,7 @@ def experience_card(scope, repair: dict, verification: dict) -> dict:
     return {
         "protocol": scope.protocol, "rule_id": scope.rule_id, "problem_type": scope.problem_type,
         "status": verification["status"], "reason": verification["reason"],
+        "confidence": verification.get("confidence"),
         "source": spec["source"], "rfc_quote": spec.get("rfc_quote"),
         "targets": verification["target_tests"], "observations": spec["results"],
         "missing": spec["missing"],

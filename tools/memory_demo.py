@@ -54,8 +54,8 @@ def walkthrough(root):
             "evidence_checklist": review, "memory_rule_id": chosen["id"] if chosen else None,
         })
         baseline, after = run / "baseline.xml", run / "candidate.xml"
-        measure(source, baseline)
-        measure(candidate, after)
+        measure(source, baseline, check_type=True)
+        measure(candidate, after, check_type=True)
         result = verify_review(root, run, candidate, baseline, after, "limit", criteria=criteria)
         rule, = library.inspect("rules")
         stages.append({"case": case, "status": result["status"], "rule": rule["status"],

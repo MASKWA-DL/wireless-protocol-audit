@@ -1,14 +1,19 @@
 """Check that only comparable, reproducible regression evidence enters the library."""
 
+from contextlib import redirect_stdout
+import io
 import json
 import tempfile
 import unittest
 from dataclasses import asdict
 from pathlib import Path
 
+from protocol_audit.__main__ import main
 from protocol_audit.experience_agent import ExperienceAgent, ExperienceScope
 from protocol_audit.pipeline import write_report
-from protocol_audit.project_verification import check_review_files, junit_results, verify_review
+from protocol_audit.project_verification import (
+    check_review_files, human_review, junit_results, pending_reviews, verify_review,
+)
 from protocol_audit.review import prepare_submission
 from protocol_audit.submission import fingerprint
 
@@ -81,9 +86,104 @@ class VerificationEvidenceTests(unittest.TestCase):
         self.assertEqual(db.count(), 0)
         self.assertEqual(len(db.history("inconclusive")), 3)
         self.assertEqual(db.history("rejected")[0]["card"]["observations"][0]["candidate"], -1)
-        self.assertTrue(self.measured(new=9)["archived"])
+        self.assertTrue(self.measured(new=9, extra='<testcase name="second_control"/>')["archived"])
         self.assertEqual(db.count(), 1)
         self.assertEqual(db.search(include_evidence=True)[0]["verified_targets"], ["target"])
+
+    def test_low_confidence_review_defers_all_learning_and_is_idempotent(self):
+        result = self.measured()
+        self.assertEqual((result["confidence"]["score"], result["human_review"]["state"]), (70, "pending"))
+        self.assertFalse(result["archived"])
+        self.assertFalse(self.measured()["archived"])
+        store = ExperienceAgent(self.workspace / "experience.sqlite3", read_only=True)
+        self.assertEqual(store.count(), 0)
+        self.assertEqual(store.inspect("rules"), [])
+        self.assertEqual(store.history("verified")[0]["human_review"], "pending")
+        self.assertEqual(len(pending_reviews(self.workspace)), 1)
+        self.assertEqual(human_review(self.workspace, self.run_path)["human_review"]["state"], "pending")
+        with self.assertRaises(ValueError):
+            human_review(self.workspace, self.run_path, "approved", " ", "checked")
+        approved = human_review(self.workspace, self.run_path, "approved", "teacher", "checked")
+        self.assertTrue(approved["archived"])
+        self.assertEqual(approved["human_review"]["reviewer"], "teacher")
+        self.assertEqual(pending_reviews(self.workspace), [])
+        self.assertEqual(store.count(), 1)
+        self.assertEqual(store.inspect("rules")[0]["support"], 1)
+        self.assertEqual(self.measured()["human_review"]["state"], "approved")
+        with self.assertRaises(ValueError):
+            human_review(self.workspace, self.run_path, "declined", "other", "changed")
+        self.assertEqual(store.history("verified")[0]["human_review"], "approved")
+
+    def test_decline_keeps_machine_evidence_and_excludes_memory(self):
+        self.measured()
+        result = human_review(self.workspace, self.run_path, "declined", "student", "coverage too narrow")
+        self.assertEqual(result["human_review"]["state"], "declined")
+        self.assertEqual(result["status"], "verified")
+        self.assertFalse(result["archived"])
+        self.assertEqual(self.measured()["human_review"]["state"], "declined")
+        self.assertEqual(pending_reviews(self.workspace), [])
+        store = ExperienceAgent(self.workspace / "experience.sqlite3", read_only=True)
+        self.assertEqual(store.count(), 0)
+        self.assertEqual(store.inspect("rules"), [])
+
+    def test_review_cannot_bypass_failure_or_incomplete_evidence(self):
+        for result in (self.verify(), self.measured(new=-1)):
+            self.assertIn(result["confidence"]["score"], (None, 0))
+            self.assertEqual(result["human_review"]["state"], "blocked")
+            with self.assertRaises(ValueError):
+                human_review(self.workspace, self.run_path, "approved", "staff", "ok")
+        self.assertEqual(pending_reviews(self.workspace), [])
+
+    def test_approval_rechecks_candidate_snapshot_and_score(self):
+        self.measured()
+        for path in (self.candidate, self.patch, self.source):
+            data = path.read_bytes()
+            path.write_bytes(data + b" ")
+            with self.assertRaisesRegex(ValueError, "changed"):
+                human_review(self.workspace, self.run_path, "approved", "staff", "ok")
+            path.write_bytes(data)
+        for file in ("repair_report.json", "verification_report.json", "audit_report.json"):
+            path = self.run_path / file
+            data = path.read_bytes()
+            changed = json.loads(data)
+            if file == "verification_report.json":
+                changed["confidence"]["score"] = 100
+            else:
+                changed["reason"] = "different"
+            write_report(path, changed)
+            with self.assertRaises(ValueError):
+                human_review(self.workspace, self.run_path, "approved", "staff", "ok")
+            path.write_bytes(data)
+        self.assertEqual(len(pending_reviews(self.workspace)), 1)
+
+    def test_threshold_auto_archive(self):
+        result = self.measured(extra='<testcase name="check_type"/>')
+        self.assertEqual(result["confidence"]["score"], 80)
+        self.assertTrue(result["archived"])
+        self.assertEqual(result["human_review"]["state"], "not_required")
+        self.assertEqual(pending_reviews(self.workspace), [])
+
+    def test_cli_signals_pending_until_explicit_approval(self):
+        def invoke(*args):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = main(["--output", str(self.workspace), *args])
+            return code, json.loads(output.getvalue())
+
+        self.measured()
+        args = ("verify", "--run", str(self.run_path), "--tested-file", str(self.candidate),
+                "--baseline-junit", str(self.before), "--candidate-junit", str(self.after),
+                "--target-test", "target", "--criteria", str(self.workspace / "criteria.json"))
+        self.assertEqual(invoke(*args)[0], 1)
+        code, queue = invoke("human-review")
+        self.assertEqual(code, 0)
+        self.assertEqual(queue[0]["path"], str(self.run_path))
+        code, data = invoke("human-review", "--run", str(self.run_path), "--decision", "approved",
+                            "--reviewer", "test", "--reason", "test only")
+        self.assertEqual(code, 0)
+        self.assertTrue(data["archived"])
+        self.assertEqual(invoke(*args)[0], 0)
+        self.assertEqual(invoke("human-review"), (0, []))
 
     def test_invalid_quote_and_measurements_cannot_enter_library(self):
         with self.assertRaisesRegex(ValueError, "quote"):
@@ -164,7 +264,7 @@ class VerificationEvidenceTests(unittest.TestCase):
         self.assertEqual(details[1]["message"], "test 0 failed")
 
     def test_verified_evidence_cannot_be_replaced_even_by_another_pass(self):
-        skipped = '<testcase name="optional"><skipped/></testcase>'
+        skipped = '<testcase name="optional"><skipped/></testcase><testcase name="second_control"/>'
         self.assertTrue(self.measured(extra=skipped)["archived"])
         saved = self.run_path / "verification_report.json"
         evidence = json.loads(saved.read_bytes())

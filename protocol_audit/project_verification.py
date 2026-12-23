@@ -3,10 +3,12 @@
 import hashlib
 import json
 from collections import Counter
+from contextlib import closing
 from pathlib import Path
 from xml.etree import ElementTree
 
 from .detection_agent import citation_matches
+from .confidence import confidence, review_state
 from .evidence import classify, evaluate_criteria, experience_card
 from .experience_agent import ExperienceScope
 from .pipeline import make_experience_agent, write_report
@@ -251,16 +253,65 @@ def verify_review(
         ],
     }
     verification["status"], verification["reason"] = classify(verification)
+    verification["confidence"] = confidence(verification)
     if repair["status"] == "verified":
         prior = json.loads((run_path / "verification_report.json").read_bytes())
+        if "confidence" not in prior:
+            verification.pop("confidence")  # Preserve immutable pre-scoring archives.
         if verification["status"] != "verified" or prior != verification:
             raise ValueError("This candidate already has a verified archive. Start a separate review for new evidence.")
-        return {**prior, "archived": False, "path": str(run_path)}
+        with closing(make_experience_agent(workspace).connect()) as db:
+            human = review_state(db, prior)
+        return {**prior, "human_review": human, "archived": False, "path": str(run_path)}
 
     repair["status"] = verification["status"]
+    repair["confidence"] = verification["confidence"]
     scope = ExperienceScope(**repair["scope"])
     repair["experience_card"] = experience_card(scope, repair, verification)
-    archived = make_experience_agent(workspace).archive_project(scope, audit, repair, verification)
+    store = make_experience_agent(workspace)
+    archived = store.archive_project(scope, audit, repair, verification, run_name=run_path.name)
+    with closing(store.connect()) as db:
+        repair["human_review"] = review_state(db, verification)
     write_report(run_path / "verification_report.json", verification)
     write_report(run_path / "repair_report.json", repair)
-    return {**verification, "archived": archived, "path": str(run_path)}
+    return {**verification, "human_review": repair["human_review"], "archived": archived, "path": str(run_path)}
+
+
+def pending_reviews(workspace: Path) -> list[dict]:
+    if not (workspace / "experience.sqlite3").is_file():
+        return []
+    with closing(make_experience_agent(workspace).connect()) as db:
+        rows = db.execute("""SELECT run_name, created_at, d.case_id, d.candidate_sha256, verification
+                             FROM human_reviews h JOIN decisions d USING(evidence_id)
+                             WHERE state='pending' ORDER BY h.rowid""")
+        return [{"path": str(workspace / "reviews" / row["run_name"]), "case_id": row["case_id"],
+                 "candidate_sha256": row["candidate_sha256"], "created_at": row["created_at"],
+                 "confidence": json.loads(row["verification"])["confidence"]} for row in rows]
+
+
+def human_review(workspace: Path, run: Path, decision: str | None = None,
+                 reviewer: str = "", reason: str = "") -> dict:
+    run = resolve_review(workspace, run)
+    repair = json.loads((run / "repair_report.json").read_bytes())
+    audit = json.loads((run / "audit_report.json").read_bytes())
+    report = json.loads((run / "verification_report.json").read_bytes())
+    check_review_files(run, audit, repair)
+    if any(report[k] != repair[k] for k in ("case_id", "candidate_sha256", "source_sha256", "status")):
+        raise ValueError("The current repair does not match the verification.")
+    if (not report.get("confidence") or report["confidence"] != confidence(report)
+            or repair.get("confidence") != report["confidence"]):
+        raise ValueError("Missing or inconsistent confidence evidence.")
+    store = make_experience_agent(workspace)
+    archived = False
+    if decision is not None:
+        archived = store.archive_project(ExperienceScope(**repair["scope"]), audit, repair, report,
+                                         run_name=run.name, decision=(decision, reviewer, reason))
+    with closing(store.connect()) as db:
+        human = review_state(db, report)
+    if decision is not None:
+        repair["human_review"] = human
+        write_report(run / "repair_report.json", repair)
+    return {"path": str(run), "file": repair["file"], "candidate_sha256": report["candidate_sha256"],
+            "candidate": str(run / repair["candidate_path"]), "patch": str(run / "candidate.patch")
+            if repair.get("patch_sha256") else None, "status": report["status"], "confidence": report["confidence"],
+            "specification": report["specification"], "human_review": human, "archived": archived}

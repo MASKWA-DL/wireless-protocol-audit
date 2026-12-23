@@ -30,6 +30,7 @@ def reports(case, passed=True, used=None):
                          "op": "gt", "value": 0, "baseline": 0, "candidate": int(passed)}]},
                     "checks": [{"check": name, "passed": passed or name not in failed} for name in sorted(REQUIRED)]}
     verification["reason"] = classify(verification)[1]
+    next(row for row in verification["checks"] if row["check"] == "baseline_controls_preserved")["baseline_passing"] = 2
     repair["experience_card"] = experience_card(SCOPE, repair, verification)
     return audit, repair, verification
 

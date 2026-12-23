@@ -217,6 +217,7 @@ def run_lwip_tests(
             if not set(targets).issubset(report["baseline"]["failures"]):
                 result = verify_review(workspace, run, baseline_junit=out / "baseline.xml", target=targets)
                 report.update(status=result["status"], archived=False, target_tests=targets,
+                              confidence=result["confidence"], human_review=result["human_review"],
                               reason="原版未确认全部目标失败，未执行候选。")
                 write_report(out / "build_report.json", report)
                 return report
@@ -227,6 +228,6 @@ def run_lwip_tests(
             result = verify_review(workspace, run, tested, out / "baseline.xml", out / "candidate.xml",
                                    targets, criteria=_criteria(spec))
             report.update(status=result["status"], reason=result["reason"], archived=result["archived"], target_test=targets[0],
-                          target_tests=targets)
+                          target_tests=targets, confidence=result.get("confidence"), human_review=result["human_review"])
             write_report(out / "build_report.json", report)
     return report

@@ -9,7 +9,7 @@ from unittest.mock import patch
 from protocol_audit.experience_agent import ExperienceAgent
 from protocol_audit.model_agents import ModelAgents
 from protocol_audit.model_client import ModelClient
-from protocol_audit.project_verification import verify_review
+from protocol_audit.project_verification import human_review, verify_review
 from protocol_audit.review import review_submission, revise_review
 from protocol_audit.submission import read_section
 
@@ -106,7 +106,10 @@ class ProjectReviewTests(unittest.TestCase):
             args = workspace, path, candidate, before, after, "Limits::positive"
             verified = verify_review(*args, criteria=criteria)
             self.assertEqual(verified["status"], "verified")
-            self.assertTrue(verified["archived"])
+            self.assertFalse(verified["archived"])
+            self.assertEqual(verified["human_review"]["state"], "pending")
+            approved = human_review(workspace, path, "approved", "test", "已核对本次正数约束和对照。")
+            self.assertTrue(approved["archived"])
             self.assertFalse(verify_review(*args, criteria=criteria)["archived"])
             self.assertEqual(ExperienceAgent(workspace / "experience.sqlite3", read_only=True).count(), 1)
 

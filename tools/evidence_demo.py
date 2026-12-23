@@ -15,10 +15,13 @@ from protocol_audit.submission import fingerprint
 RULE = "The limit must be positive."
 
 
-def measure(source: Path, xml: Path) -> None:
+def measure(source: Path, xml: Path, *, check_type=False) -> None:
     limit, control = ast.literal_eval(source.read_text(encoding="utf-8"))
     root = ET.Element("testsuite")
-    for name, value, passed in (("limit", limit, limit > 0), ("control", control, control == 42)):
+    tests = [("limit", limit, limit > 0), ("control", control, control == 42)]
+    if check_type:
+        tests.append(("integer_output", int(type(limit) is int), type(limit) is int))
+    for name, value, passed in tests:
         case = ET.SubElement(root, "testcase", name=name)
         ET.SubElement(ET.SubElement(case, "properties"), "property", name="observed", value=str(value))
         if not passed:
@@ -57,8 +60,9 @@ def demo(workspace: Path) -> None:
         result = verify_review(workspace, run, candidate, baseline, after, "limit",
                                criteria=criteria if use_criteria else None)
         count = ExperienceAgent(workspace / "experience.sqlite3", read_only=True).count()
-        print(f"0 -> {value:2}  {result['status']:13}  正式经验 {count} 条  {result['reason']}")
-    print(f'python -m protocol_audit --output "{workspace}" library --status verified')
+        print(f"0 -> {value:2}  {result['status']:13}  评分 {result['confidence']['score']}  "
+              f"审核 {result['human_review']['state']}  正式经验 {count} 条  {result['reason']}")
+    print(f'python -m protocol_audit --output "{workspace}" human-review')
 
 
 if __name__ == "__main__":

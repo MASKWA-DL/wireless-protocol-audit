@@ -1,6 +1,6 @@
 # 无线网络协议实现审计与闭环修复
 
-输入自己的 Python 或 C/C++ 源码、RFC 纯文本文件、协议名称和要核查的章节。索引 Agent 筛选相关源码片段，检测 Agent 给出条款与行号证据，修复 Agent 生成候选补丁，经验库管理模块在规范判据与回归核验同时通过后归档。
+输入自己的 Python 或 C/C++ 源码、RFC 纯文本文件、协议名称和要核查的章节。索引 Agent 筛选相关源码片段，检测 Agent 给出条款与行号证据，修复 Agent 生成候选补丁。核验后系统给出修复置信度，低分候选须经人工批准才能进入正式经验库。
 
 项目使用 Python 3.10 及以上版本。下列命令在仓库根目录执行。使用 `--output <工作区>` 时请放在子命令之前，后续命令使用同一工作区。默认输出到 `results/project`。
 
@@ -18,9 +18,17 @@ python -m protocol_audit memory events
 
 ## 离线演示经验入库
 
-在包含 `protocol_audit` 的目录运行 `python -m tools.evidence_demo`。演示使用虚构条款“结果必须为正”、两个整数和模拟的审计报告，无需联网、编译器或模型。三次试验的原值均为 0，对照值保持 42。候选值 3 缺少独立判据，记录为待核验；候选值 −1 未通过断言，记录为拒绝；候选值 7 同时通过判据与回归，正式经验增加到 1 条。每次演示使用独立的 `results/evidence-demo-*/`，不会混入正式库。最后一行会打印查询该库的命令。
+在包含 `protocol_audit` 的目录运行 `python -m tools.evidence_demo`。演示使用虚构条款“结果必须为正”、两个整数和模拟的审计报告，无需联网、编译器或模型。三次试验的原值均为 0，对照值保持 42。候选值 3 缺少独立判据，候选值 −1 未通过断言，候选值 7 通过核验但只获得 70 分，进入人工审核队列。批准前正式经验为 0 条。每次演示使用独立的 `results/evidence-demo-*/`，最后一行打印查询该队列的命令。
 
 ## 克隆后使用
+
+建议在项目虚拟环境中安装 Tree-sitter 和三种语言的语法包。以下命令适用于 Windows PowerShell，已有虚拟环境时可直接在其中执行安装命令。
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+```
 
 仓库包含源码、测试、lwIP 的 `dhcp.c` 和 RFC 2131。可先运行 `python -m unittest discover -s tests -v`，再使用下文的 `index` 命令。未准备外部材料时，依赖样本的测试会跳过。
 
@@ -96,6 +104,20 @@ python -m protocol_audit lwip-test --protocol IGMP
 
 `index` 读取 UTF-8 源码与 RFC，生成 `source_index.json` 和 `submission.json`。`lwip-test` 直接编译原版 C 代码，两个命令均不调用模型。每次基线写入独立的 `lwip-tests/ack-*/` 或 `lwip-tests/membership-*/`，包含 `build_report.json`、`compiler.log`、`baseline.log` 和 `baseline.xml`。
 
+### 源码如何分段
+
+`index` 和 `review` 共用 Tree-sitter 具体语法树（CST）切分 Python、C 和 C++ 源码。函数、类、结构体及模板优先完整保留，紧邻的文档注释和 Python 装饰器随定义一起保留。全局声明等其余代码也会进入索引。Python 的 AST 继续提供函数名和调用信息。
+
+每个片段最多 14,000 个字符。超出时优先沿语句和代码块边界分段，找不到合适边界时才按行分段。单行本身超过上限时会提示文件和行号。源码不会被重新格式化。
+
+在 `source_index.json` 中查看每个文件的 `language`、`segmentation` 和 `segments`。片段以原文件顺序保存，`start` 和 `end` 都是从 1 开始的原文行号，包含结束行。
+
+| segmentation | 含义 |
+|---|---|
+| `cst` | 使用完整语法树 |
+| `cst_partial` | 语法树含解析错误，例如 C 宏未展开，仍使用可识别的边界 |
+| `lines` | 解析器不可用或无法生成可用的树，回退到原来的 76 行窗口、60 行步长，并记录 `fallback_reason` |
+
 - 默认从 本地 `lwIP-master.zip` 读取头文件和 10 个配套 C 文件，锁定提交 `777e6d40d510a3de4357a268532f6b5bcc039037`。可以用 `--archive` 指定同一 ZIP 的其他位置。程序检查 ZIP 的 SHA-256，并将项目内 `dhcp.c` 与归档原文逐字节比较。测试其他受信任的本地版本时，用 `--source <dhcp.c 路径>` 明确选择。
 - 测试调用真实 `dhcp_handle_ack`，从已解码选项检查 1、8、24 小时租期的默认和显式 T1、T2，以及租期本身。共 15 项，未接入网络。每个测试 ID 为 `DhcpAck.<租期>::<字段>`。默认值依据 [RFC 2131 第 4.4.5 节](https://www.rfc-editor.org/rfc/rfc2131.html#section-4.4.5)。
 - 编译时可用系统 `cc`、Clang、GCC 或 Zig，也可用下面的命令安装项目本地编译器。首次编译需要生成运行库缓存。
@@ -144,13 +166,41 @@ python -m protocol_audit repair --run '<审计目录>' --finding '<发现编号>
 
 | 结果 | 解释 | 对经验库的影响 |
 | --- | --- | --- |
-| `verified` | 原版违反指定属性，候选满足该属性，回归与文件核对通过 | 可供后续检索，若采用历史经验则记成功 |
+| `verified` | 原版违反指定属性，候选满足该属性，回归与文件核对通过 | 达到分数线或人工批准后，才进入正式经验库、规则归纳与反馈 |
 | `inconclusive` | 缺少目标判据、实测值、可比报告或正常对照，或存在执行错误 | 仅留痕，不更新评分，补齐证据后可再次核验 |
 | `rejected` | 在可比较的报告中候选断言失败，或候选实测值违反已对齐的判据 | 保留失败证据，不加入正式库，若采用历史经验则记失败 |
 
 文件变动、非法输入及构建异常仍作为操作错误单独报告。一次通过仅覆盖所列用例与约束。系统无法证明外部测试由谁执行、判据是否已在修复前确定，或自然语言到判据的翻译是否正确。实验报告应说明这些信任假设。
 
 每次核验输出 `verification_report.json`，并在 `repair_report.json` 中生成 `experience_card`。卡片记录协议、章节、问题类型、引文、目标、两版实测值、未满足项、判定原因与适用范围。SQLite 的 `decisions` 按证据指纹去重，保留各轮历史。只有已核验的正式经验进入检索。排序仍使用（成功复用案例数 + 1）/（有明确反馈的复用案例数 + 2），同一经验与案例组合以最后一次明确反馈为准。旧版经验保留供查阅，需重新审阅核验后才能参与新版检索。
+
+### 修复置信度与人工审核
+
+生成候选时 `repair_report.json` 的 `confidence` 为 `null`。经过核验后，修复报告和 `verification_report.json` 均记录 `confidence.score`、逐项分数、阈值和限制。评分依据为可复现的测试证据，尚未通过带标签的样本校准。70 分不能解释成修复正确率 70%。模型复核意见和历史经验评分不参与打分。
+
+| 证据 | 分数 |
+| --- | ---: |
+| 引文对齐、文件一致 | 各 10 |
+| 规范属性与回归检查 | 各 25 |
+| 至少两个不同目标 | 10 |
+| 至少两个正常对照 | 10 |
+| 框架内置 lwIP 编译及运行 | 10 |
+
+当前策略 `evidence-v1` 仅在所有强制检查通过后加总。80 分及以上自动归档，低于 80 分自动排队。证据不足不评分，应先补齐证据。测试明确拒绝记 0 分。这两类都不能人工放行。用例数量只能粗略表示测试范围，不能保证用例相互独立。
+
+机器判定 `status` 和入库审核 `human_review.state` 分开保存。机器结果为 `verified` 时仍需查看审核状态。待审 `pending` 和人工拒绝 `declined` 均不会新增正式经验、生成规则或更新复用分数，核验命令退出码为 1。通过 `approved` 或免审 `not_required` 表示允许入库。历史查询 `library --status verified` 保留全部机器通过记录，包括待审、拒绝的记录。
+
+```powershell
+# 查询队列。使用独立工作区时，在每条命令的子命令前加 --output '<工作区>'
+python -m protocol_audit human-review
+python -m protocol_audit human-review --run '<队列中的审计目录>'
+
+# 核对候选、原始规范、测试范围和补丁后，选择一项记录真实决定
+python -m protocol_audit human-review --run '<审计目录>' --decision approved --reviewer '<姓名>' --reason '<通过依据>'
+python -m protocol_audit human-review --run '<审计目录>' --decision declined --reviewer '<姓名>' --reason '<拒绝理由>'
+```
+
+人工审核由本地命令记录，不会自动通知他人。SQLite 保存审核人、理由和时间，审核人姓名由操作人填写，未接入身份认证。提交决定时重新核对原始文件、候选文件、补丁及报告快照。每份证据仅能决定一次，更换候选或已通过的核验证据需要新建审计。人工批准仅允许经验归档，不会修改原始源码。旧版已归档结果保留原样。
 
 ### lwIP 计时和成员状态测试
 
@@ -197,7 +247,7 @@ python -m protocol_audit lwip-test --run '<候选所在的运行目录>' --targe
 python -m protocol_audit verify --run '<候选所在的运行目录>' --tested-file '<参测候选文件>' --baseline-junit '.\baseline.xml' --candidate-junit '.\candidate.xml' --target-test 'limit' --criteria '.\criteria.json'
 ```
 
-两版的用例 ID 集合须一致，不能新增跳过。`verify` 和 `lwip-test` 可重复使用 `--target-test` 指定多个目标。所有目标都必须从 `failure` 变为通过，原版无执行错误且至少有一个通过的正常对照，全部正常对照继续通过，候选无失败或错误。结果写入 `verification_report.json`。通过后保存到 SQLite，已归档的证据不能被另一份报告覆盖。
+两版的用例 ID 集合须一致，不能新增跳过。`verify` 和 `lwip-test` 可重复使用 `--target-test` 指定多个目标。所有目标都必须从 `failure` 变为通过，原版无执行错误且至少有一个通过的正常对照，全部正常对照继续通过，候选无失败或错误。结果写入 `verification_report.json`。本例只有一个目标和一个对照，外部报告通过后仍需人工审核。
 
 ### 检验 Agent 读取经验库和规则库
 

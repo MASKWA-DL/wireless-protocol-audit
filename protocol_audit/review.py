@@ -76,7 +76,8 @@ def _repair(
     repair["evidence_checklist"] = audit.get("evidence_checklists", {}).get(str(number), [])
     write_report(run / "audit_report.json", {**audit, "case_id": repair["case_id"]})
     write_report(run / "repair_report.json", repair)
-    return {"repair_status": repair["status"], "finding_index": number, "reason": repair["reason"]}
+    return {"repair_status": repair["status"], "finding_index": number, "reason": repair["reason"],
+            "confidence": repair["confidence"]}
 
 
 def review_submission(

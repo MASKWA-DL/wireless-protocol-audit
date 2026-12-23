@@ -8,6 +8,7 @@ from dataclasses import astuple, dataclass
 from pathlib import Path
 
 from . import memory_rules, memory_views
+from .confidence import gate, review_state
 from .replacement import DEFAULTS, admit, load_cache, log_event, save_cache
 from .evidence import OPS, classify, experience_card
 
@@ -40,6 +41,13 @@ CREATE TABLE IF NOT EXISTS decisions (
     card TEXT NOT NULL,
     verification TEXT NOT NULL,
     saved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS human_reviews (
+    evidence_id TEXT PRIMARY KEY REFERENCES decisions(evidence_id),
+    run_name TEXT NOT NULL, snapshot TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending','approved','declined')),
+    reviewer TEXT, reason TEXT, decided_at TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS feedback (
     experience_id TEXT NOT NULL REFERENCES experiences(case_id),
@@ -96,7 +104,9 @@ class ExperienceAgent:
             scope = ExperienceScope(row["protocol"], row["rule_id"], row["problem_type"], row["model_version"])
             memory_views.index_card(db, row["case_id"], scope, json.loads(row["repair_report"]))
             admit(db, "experience", row["case_id"])
-        for row in db.execute("SELECT evidence_id,card,verification FROM decisions ORDER BY rowid"):
+        for row in db.execute("""SELECT d.evidence_id,card,verification FROM decisions d
+                               LEFT JOIN human_reviews h ON d.evidence_id=h.evidence_id
+                               WHERE h.state IS NULL OR h.state='approved' ORDER BY d.rowid"""):
             info = json.loads(row["card"])
             verification = json.loads(row["verification"])
             old = db.execute("SELECT model_version FROM experiences WHERE strategy=? AND case_id=?",
@@ -176,8 +186,12 @@ class ExperienceAgent:
                     "WHERE strategy='source-correction' ORDER BY saved_at DESC")]
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decisions'").fetchone():
                 return []
-            rows = db.execute("SELECT case_id, candidate_sha256, saved_at, card FROM decisions "
-                              "WHERE status=? ORDER BY rowid DESC", (status,))
+            has_queue = db.execute("SELECT 1 FROM sqlite_master WHERE name='human_reviews'").fetchone()
+            join = " LEFT JOIN human_reviews h USING(evidence_id)" if has_queue else ""
+            state = "h.state" if has_queue else "NULL"
+            rows = db.execute(f"""SELECT d.case_id, d.candidate_sha256, d.saved_at, d.card,
+                                  {state} AS human_review FROM decisions d {join}
+                                  WHERE d.status=? ORDER BY d.rowid DESC""", (status,))
             return [{**dict(row), "card": json.loads(row["card"])} for row in rows]
 
     def search(
@@ -216,6 +230,7 @@ class ExperienceAgent:
 
     def archive_project(
         self, scope: ExperienceScope, audit: dict, repair: dict, verification: dict,
+        *, run_name: str | None = None, decision: tuple[str, str, str] | None = None,
     ) -> bool:
         # 正式审计入库前，确认审计、修复与测试证据三份报告使用同一个案例 ID。
         case_id = repair["case_id"]
@@ -242,6 +257,8 @@ class ExperienceAgent:
                         or op(row["baseline"], row["value"]) or not op(row["candidate"], row["value"])):
                     raise ValueError("Observed values do not support the verified status.")
         card = experience_card(scope, repair, verification)
+        if decision is not None and repair.get("experience_card") != card:
+            raise ValueError("The repair evidence card changed after verification.")
         repair = {**repair, "experience_card": card}
         payload = json.dumps(verification, sort_keys=True, ensure_ascii=False)
         evidence_id = hashlib.sha256(payload.encode()).hexdigest()
@@ -250,8 +267,14 @@ class ExperienceAgent:
                 "INSERT INTO decisions(evidence_id,case_id,candidate_sha256,status,card,verification) "
                 "VALUES (?,?,?,?,?,?) ON CONFLICT(evidence_id) DO NOTHING",
                 (evidence_id, case_id, repair["candidate_sha256"], status, json.dumps(card, ensure_ascii=False), payload))
-            if not added.rowcount:
+            if decision is not None and added.rowcount:
+                raise ValueError("No stored evidence for this human review.")
+            if not added.rowcount and decision is None:
                 return False
+            if not gate(connection, audit, repair, verification, run_name, decision):
+                return False
+            if decision is not None:
+                repair["human_review"] = review_state(connection, verification)
             memory_rules.observe(connection, scope, evidence_id, verification)
             memory_views.apply_feedback(connection, repair, verification)
             if status == "inconclusive":
