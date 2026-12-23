@@ -155,7 +155,7 @@ $env:OPENAI_MODEL = '填写服务商提供的模型ID'
 $env:OPENAI_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'API Key' -AsSecureString)).Password
 ```
 
-运行审计。程序会将指定的小节和选中的源码片段发给配置的模型服务。修复请求还可能附带经验摘要、上次补丁与失败断言。每次成功生成候选会多发一次修后审核请求，只包含本次补丁、修改前后的同文件上下文（每版约 14,000 字符以内）、修改位置、协议名和 RFC 条款。小文件可能完整发送。
+运行审计。程序会将指定的小节和选中的源码片段发给配置的模型服务。检测请求可附带历史核验的证据来源和索引中的目标数量。修复 Agent 不读经验或规则，重试时可接收同一案例的上次补丁和失败断言。每次成功生成候选会多发一次修后审核请求，只包含本次补丁、修改前后的同文件上下文（每版约 14,000 字符以内）、修改位置、协议名和 RFC 条款。小文件可能完整发送。
 
 ```powershell
 python -m protocol_audit review --source '.\inputs\lwip\dhcp.c' --rfc '.\inputs\rfc\rfc2131.txt' --section 4.4.5 --protocol DHCPv4
@@ -163,11 +163,11 @@ python -m protocol_audit review --source '.\inputs\lwip\dhcp.c' --rfc '.\inputs\
 
 每次运行写入 `results/project/reviews/` 下的独立目录。默认审阅 3 个相关源码片段，可用 `--windows` 调整。审计报告记录已审阅和索引的片段数量，结论对应审阅到的范围。
 
-- `audit_report.json` 记录引用的 RFC 语句、文件、行号和模型判断。无法对齐原文或源码位置的发现标成证据不足。
-- `repair_report.json` 记录候选方案和采用的经验。有可局部修改的发现时，输出 `candidate.patch` 和 `candidate/` 下的候选文件，状态为 `pending_verification`。可以在源码副本里审阅这个补丁。
+- `audit_report.json` 记录引用的 RFC 语句、文件、行号和模型判断。`detection_memory` 记录检测阶段看到的历史核验统计。无法对齐原文或源码位置的发现标成证据不足。
+- `repair_report.json` 记录候选方案和修后审核分数。报告中的 `evidence_checklist` 留给后续证据复核，修复与修后审核请求均不携带它。有可局部修改的发现时，输出 `candidate.patch` 和 `candidate/` 下的候选文件，状态为 `pending_verification`。
 - `agent_trace.json` 记录选段、检测、修复和修后审核调用。获准入库后，经验管理调用单独记录在 `experience_agent_report.json`。
 
-每个角色默认共取至多 3 条经验和规则。按协议、章节、问题类型、RFC 正文指纹及引文筛选，再根据各角色的历史反馈排序和去重。复核清单在初始判断之后生成，修复阶段可取历史摘要和已生效的测试规律。用 `--top-k 0` 关闭检索，或用 `--top-k 1` 至 `--top-k 10` 指定上限。
+检测 Agent 只读同协议、同章节、同 RFC 正文指纹的常驻经验统计，排除本次提交中的所有源文件。后续证据复核 Agent 仍可读取按问题类型和引文筛选的检验清单。两个视图各默认最多 3 条。用 `--top-k 0` 关闭新检索，或用 `--top-k 1` 至 `--top-k 10` 指定上限。
 
 ### 从已完成的审计继续修复
 

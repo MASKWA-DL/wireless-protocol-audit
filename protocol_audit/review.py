@@ -69,12 +69,11 @@ def _checklist(workspace, protocol, rfc, finding, source, top_k):
 
 
 def _repair(
-    workspace: Path, run: Path, audit: dict, number: int, source: str, rfc: RfcSection,
+    run: Path, audit: dict, number: int, source: str, rfc: RfcSection,
     agents: ModelAgents, top_k: int, previous: dict | None = None,
 ) -> dict:
     finding = audit["findings"][number - 1]
-    repair = draft_repair(workspace, run, audit["protocol"], rfc, finding, source,
-                          number, agents, top_k, previous_attempt=previous)
+    repair = draft_repair(run, audit["protocol"], rfc, finding, source, number, agents, previous_attempt=previous)
     extra = {}
     if repair["status"] == "pending_verification":
         review = review_patch(run, agents, repair, finding, source, rfc)
@@ -82,6 +81,7 @@ def _repair(
         repair["confidence"] = review_confidence(review)
         extra["patch_review"] = review
     # Keep the checklist for later evidence review and feedback only.
+    repair["retrieval_limit"] = top_k
     repair["evidence_checklist"] = audit.get("evidence_checklists", {}).get(str(number), [])
     write_report(run / "audit_report.json", {**audit, "case_id": repair["case_id"],
                                              "patch_review_required": bool(extra)})
@@ -98,17 +98,23 @@ def review_submission(
     run, rfc, sources, pending = prepare_submission(source, rfc_file, section, protocol, workspace)
     findings = []
     total = len(pending)
+    library = workspace / "experience.sqlite3"
+    history = []
+    if top_k and library.is_file():
+        history = ExperienceAgent(library, read_only=True).detection_memory(
+            protocol, rfc.rule_id, fingerprint(rfc.text), {fingerprint(s) for s in sources.values()}, top_k)
     with _trace(agents, run):
         for _ in range(min(total, window_limit)):
             window = select_window(agents, rfc, pending)
             pending.remove(window)
-            findings.append(inspect_window(agents, rfc, window, sources[window.file]))
+            findings.append(inspect_window(agents, rfc, window, sources[window.file], detection_memory=history))
 
         audit = {
             "protocol": protocol, "rule_id": rfc.rule_id, "rfc_heading": rfc.heading,
             "rfc_source_line": rfc.line, "rfc_section_sha256": fingerprint(rfc.text),
             "coverage": {"indexed_windows": total, "reviewed_windows": len(findings)},
             "findings": findings,
+            "detection_memory": history,
             "evidence_checklists": {
                 str(i): _checklist(workspace, protocol, rfc, row, sources[row["file"]], top_k)
                 for i, row in enumerate(findings, 1) if row["status"] == "potential_deviation"
@@ -125,7 +131,7 @@ def review_submission(
         number = select_finding(findings)
         if number and not audit_only:
             original = sources[findings[number - 1]["file"]]
-            result.update(_repair(workspace, run, audit, number, original, rfc, agents, top_k))
+            result.update(_repair(run, audit, number, original, rfc, agents, top_k))
         return result
 
 
@@ -196,7 +202,7 @@ def repair_review(
     }
     write_report(run / "audit_report.json", audit)
     with _trace(agents, run):
-        result = _repair(workspace, run, audit, number, source, rfc, agents, top_k, previous)
+        result = _repair(run, audit, number, source, rfc, agents, top_k, previous)
         return {"path": str(run), "previous_review": str(prior), **result}
 
 

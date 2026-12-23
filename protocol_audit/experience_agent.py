@@ -156,6 +156,33 @@ class ExperienceAgent:
             result["rule"]["states"] = dict(db.execute("SELECT status,COUNT(*) FROM rules GROUP BY status"))
             return result
 
+    def detection_memory(self, protocol, section, version, excluded_origins, limit):
+        """Read reporting metadata only, without touching placement or legacy feedback."""
+        if not 0 <= limit <= 10:
+            raise ValueError("Invalid detection memory budget.")
+        if not limit:
+            return []
+        with closing(self.connect()) as db:
+            resident = self._resident(db)
+            if not resident:
+                return []
+            rows = db.execute("""
+                SELECT e.case_id, m.origin, m.source, json_array_length(m.targets) AS target_count
+                FROM experiences e JOIN memory_index m USING(case_id)
+                WHERE e.strategy=? AND e.protocol=? AND e.rule_id=? AND e.model_version=?
+                  AND m.origin IS NOT NULL AND m.source IN ('external','lwip')
+                ORDER BY e.rowid DESC""", (PROJECT_STRATEGY, protocol, section, version))
+            seen = set(excluded_origins)
+            result = []
+            for row in rows:
+                if row["case_id"] not in resident or row["origin"] in seen:
+                    continue
+                seen.add(row["origin"])
+                result.append({"evidence_source": row["source"], "indexed_targets": row["target_count"]})
+                if len(result) == limit:
+                    break
+            return result
+
     def recall(self, role, scope, case, origin, quote, limit=3):
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")

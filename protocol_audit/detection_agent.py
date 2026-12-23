@@ -20,7 +20,7 @@ def citation_matches(finding: dict, rfc: RfcSection) -> bool:
 
 
 def inspect_window(
-    agents: ModelAgents, rfc: RfcSection, window: SourceWindow, source: str,
+    agents: ModelAgents, rfc: RfcSection, window: SourceWindow, source: str, *, detection_memory: list,
 ) -> dict:
     # window 保存索引 Agent 选中的文件和起止行号，source 是该文件的完整文本。
     # 源码行号从 1 开始且包含结束行，所以 Python 切片用 start - 1 到 end。
@@ -37,10 +37,12 @@ def inspect_window(
     decision = agents.decide(
         "detection",
         "Review only the RFC requirement supplied and the code excerpt. "
+        "detection_memory describes prior test reporting only. Do not infer anything about the current "
+        "code from it or include historical data in your finding. "
         "Report a potential deviation only with an exact RFC quote and relevant code line range. "
         "Use insufficient_evidence when definitions or runtime context are missing. "
         "Use empty evidence fields if a finding cannot be grounded. Do not suggest triggering inputs.",
-        {"rfc": rfc.model_context(), "file": window.file, "lines": numbered},
+        {"rfc": rfc.model_context(), "file": window.file, "lines": numbered, "detection_memory": detection_memory},
         "assess_source",
         {"status": choice(REVIEW_STATUS), "problem_type": choice(KINDS), "reason": STRING,
          "rfc_quote": STRING, "first_line": choice(line_options), "last_line": choice(line_options)},

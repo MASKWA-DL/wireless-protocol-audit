@@ -50,7 +50,7 @@ class ProjectReviewTests(unittest.TestCase):
                     },
                     "propose_correction": {
                         "decision": "candidate", "replacement": "    return 1;",
-                        "reason": "satisfy the positive limit", "experience_id": "",
+                        "reason": "satisfy the positive limit",
                     },
                     "assess_patch": {
                         "syntax": "pass", "syntax_reason": "Valid return statement.", "syntax_check": "",
@@ -76,6 +76,7 @@ class ProjectReviewTests(unittest.TestCase):
             self.assertEqual(len(review_contexts), 4)
             self.assertEqual(result["confidence"]["score"], 63)
             self.assertIn(RULE, review_contexts[1][1]["rfc"]["text"])
+            self.assertEqual(review_contexts[1][1]["detection_memory"], [])
 
             candidate = path / "candidate" / source.name
             self.assertEqual(candidate.read_text(encoding="utf-8"), SOURCE.replace("return 0", "return 1"))
@@ -129,7 +130,7 @@ class ProjectReviewTests(unittest.TestCase):
             self.assertFalse(verify_review(*args, criteria=criteria)["archived"])
             self.assertEqual(ExperienceAgent(workspace / "experience.sqlite3", read_only=True).count(), 1)
 
-            # A different submitted revision can now retrieve the verified summary.
+            # A new source can see only reporting metadata from the published case.
             source.write_text("/* updated implementation */\n" + SOURCE, encoding="utf-8")
             def next_response(request):
                 result = respond(request)
@@ -148,13 +149,29 @@ class ProjectReviewTests(unittest.TestCase):
             self.assertNotIn("lesson", checklist)
             context = [context for tool, context in review_contexts if tool == "assess_source"][-1]
             self.assertNotIn("shortlist", context)
+            self.assertEqual(context["detection_memory"], [{"evidence_source": "external", "indexed_targets": 1}])
+            self.assertEqual(context["detection_memory"], audit["detection_memory"])
+            self.assertNotIn("Use a positive value.", json.dumps(context))
             repair_inputs = [context for tool, context in review_contexts if tool == "propose_correction"]
-            self.assertEqual(len(repair_inputs[-1]["shortlist"]), 1)
-            self.assertIn("Use a positive value.", repair_inputs[-1]["shortlist"][0]["lesson"])
+            self.assertEqual(set(repair_inputs[-1]), {"protocol", "rfc", "finding", "before", "block", "after"})
+            self.assertNotIn("detection_memory", json.dumps(repair_inputs[-1]))
+            self.assertNotIn("Use a positive value.", json.dumps(repair_inputs[-1]))
+            self.assertFalse(any(row["role"] == "repair" for row in
+                                 ExperienceAgent(workspace / "experience.sqlite3", read_only=True).inspect("roles")))
             review_inputs = [c for tool, c in review_contexts if tool == "assess_patch"]
             self.assertEqual(set(review_inputs[-1]), {"location", "rfc", "protocol", "original", "candidate", "diff"})
             self.assertNotIn("Limits::positive", json.dumps(review_inputs[-1]))
             self.assertNotIn("Use a positive value.", json.dumps(review_inputs[-1]))
+            with patch.object(ModelClient, "send", side_effect=next_response):
+                review_submission(workspace, source, rfc, "3.2", "TestProtocol", ModelAgents(client),
+                                  audit_only=True, top_k=0)
+                self.assertEqual(review_contexts[-1][1]["detection_memory"], [])
+                review_submission(workspace, source, rfc, "3.2", "Different", ModelAgents(client), audit_only=True)
+                self.assertEqual(review_contexts[-1][1]["detection_memory"], [])
+            source.write_text(SOURCE, encoding="utf-8")
+            with patch.object(ModelClient, "send", side_effect=respond):
+                review_submission(workspace, source, rfc, "3.2", "TestProtocol", ModelAgents(client), audit_only=True)
+                self.assertEqual(review_contexts[-1][1]["detection_memory"], [])
 
     def test_unknown_section_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
