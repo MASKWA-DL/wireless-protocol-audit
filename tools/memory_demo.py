@@ -1,5 +1,6 @@
-"""Offline DREM walkthrough and reproducible cache workload. No model or network."""
+"""DREM walkthrough. The optional --agent flag uses the configured model for memory only."""
 
+import argparse
 from collections import Counter
 from dataclasses import asdict
 import json
@@ -16,7 +17,7 @@ from protocol_audit.submission import fingerprint
 from tools.evidence_demo import measure, RULE
 
 
-def walkthrough(root):
+def walkthrough(root, *, agent=False):
     library = ExperienceAgent(root / "experience.sqlite3")
     library.configure(experiences=3, rules=1)
     spec, criteria = root / "rfc99999.txt", root / "criteria.json"
@@ -50,7 +51,8 @@ def walkthrough(root):
             "case_id": case, "scope": asdict(scope), "file": source.name, "status": "pending_verification",
             "finding_index": 1, "line_start": 1, "line_end": 1, "candidate_path": "candidate/" + source.name,
             "source_sha256": before, "candidate_sha256": fingerprint(text),
-            "experience_summary": {"lesson": "正数约束允许多个不同输出。"},
+            **({"experience_mode": "agent"} if agent else
+               {"experience_summary": {"lesson": "正数约束允许多个不同输出。"}}),
             "evidence_checklist": review, "memory_rule_id": chosen["id"] if chosen else None,
         })
         baseline, after = run / "baseline.xml", run / "candidate.xml"
@@ -60,8 +62,10 @@ def walkthrough(root):
         rule, = library.inspect("rules")
         stages.append({"case": case, "status": result["status"], "rule": rule["status"],
                        "support": rule["support"], "resident": library.count(),
-                       "review_view": review, "repair_view": repair})
-    return {"stages": stages, **{view: library.inspect(view) for view in ("rules", "roles", "stats", "events")}}
+                       "review_view": review, "repair_view": repair,
+                       "experience_agent": result.get("experience_agent")})
+    return {"agent": agent, "stages": stages,
+            **{view: library.inspect(view) for view in ("rules", "roles", "stats", "events")}}
 
 
 def trace(seed, n=3000):
@@ -112,7 +116,7 @@ def experiment():
 
 def markdown(report):
     lines = [
-        "# 双层经验库离线实验", "",
+        "# 双层经验库" + ("智能体实验" if report["agent"] else "离线实验"), "",
         "样本采用虚构的整数规范，原始值不大于零，正常对照保持 42。脚本读取字面量并生成两版 JUnit，"
         "核验和 SQLite 写入经过项目代码。审计报告、候选值及规则采用行为为模拟数据。", "",
         "## 从样本到规则", "",
@@ -121,8 +125,15 @@ def markdown(report):
     ]
     for s in report["stages"]:
         lines.append(f'| {s["case"]} | {s["status"]} | {s["rule"]} | {s["support"]} | {s["resident"]} |')
-    lines += ["", "第 4 个来源验证了从前三个来源提炼的整数条件 X ≥ 1。"
-              "最后一次输出 −1，测试判定失败，符合规则预测，因此增加一票规则支持，但没有新增正式经验。", "",
+    if report["agent"]:
+        for stage in report["stages"]:
+            result = stage["experience_agent"]
+            if result:
+                lines.extend(["", f'{stage["case"]} 经验管理 Agent 状态为 {result["status"]}。'])
+    if report["stages"][3]["rule"] == "active":
+        lines.extend(["", "第 4 个来源验证了从前三个来源提炼的整数条件 X ≥ 1。"
+                      "最后一次输出 −1，测试判定失败，符合规则预测，因此增加一票规则支持，但没有新增正式经验。"])
+    lines += ["",
               "## 同一条规则的两种反馈", "",
               "| 角色 | 检索次数 | 采用案例数 | 有明确反馈 | 正向反馈 | 平滑分数 |",
               "|---|---:|---:|---:|---:|---:|"]
@@ -130,7 +141,7 @@ def markdown(report):
         if r["layer"] == "rule":
             lines.append(f'| {r["role"]} | {r["retrieved"]} | {r["adopted"]} | {r["evaluated"]} | '
                          f'{r["successful"]} | {r["score"]:.3f} |')
-    lines += ["", "复核指标统计清单是否包含本次实测目标。修复指标统计采用后候选是否通过。每项只有一次反馈，不能推断因果。", "",
+    lines += ["", "复核指标统计清单是否包含本次实测目标。修复指标统计采用后候选是否通过。样本量有限，不能推断因果。", "",
               "## 有限容量置换", "",
               "使用随机种子 2026 生成 3,000 次访问。每 11 次有一次复核请求，修复请求包含短时扫描和工作集切换。"
               "每个容量下五种策略使用完全相同的顺序，缓存从空开始。two-list 为关闭角色保护的双队列对照。"
@@ -146,15 +157,20 @@ def markdown(report):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--agent", action="store_true", help="generate experiences and extract rules via model calls")
+    args = parser.parse_args()
     Path("results").mkdir(exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix="drem-", dir="results"))
-    report = walkthrough(folder)
+    report = walkthrough(folder, agent=args.agent)
     report["workload"] = {"seed": 2026, "requests": 3000}
     report["replacement"] = experiment()
     write_report(folder / "report.json", report)
     (folder / "report.md").write_text(markdown(report), encoding="utf-8")
     for s in report["stages"]:
         print(s["case"], s["status"], s["rule"], "support", s["support"], "resident", s["resident"])
+        if s["experience_agent"]:
+            print("experience_agent", s["experience_agent"]["status"], s["experience_agent"]["path"])
     for row in report["replacement"]:
         if row["capacity"] == 10:
             print(json.dumps(row))

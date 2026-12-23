@@ -1,10 +1,29 @@
 # 无线网络协议实现审计与闭环修复
 
-输入自己的 Python 或 C/C++ 源码、RFC 纯文本文件、协议名称和要核查的章节。索引 Agent 筛选相关源码片段，检测 Agent 给出条款与行号证据，修复 Agent 生成候选补丁。核验后系统给出修复置信度，低分候选须经人工批准才能进入正式经验库。
+输入自己的 Python 或 C/C++ 源码、RFC 纯文本文件、协议名称和要核查的章节。索引 Agent 选择片段，检测 Agent 指出条款与行号，修复 Agent 只提出候选补丁。独立的修后审核 Agent 复查修改，给出置信度及人工复核事项。
 
 项目使用 Python 3.10 及以上版本。下列命令在仓库根目录执行。使用 `--output <工作区>` 时请放在子命令之前，后续命令使用同一工作区。默认输出到 `results/project`。
 
 ## 双层经验库与规则库
+
+### 经验管理智能体
+
+新生成的修复候选在独立测试通过并获准入库后，自动调用 [ExperienceManager](protocol_audit/experience_manager.py)。需要人工复核的候选须等审核人批准。待审、人工拒绝、核验失败和证据不足都不生成正式经验。
+
+1. `generate_experience` 结合当次引文、修改理由、两版实测值和正常对照，生成一条经验、验证方法和适用限制。修复智能体不再提前草拟经验。
+2. 同一范围和测试目标下，首次集齐三个不同来源的已准入经验时，`extract_experience_rule` 阅读这三条经验和观测，提出整数条件及理由，或主动暂缓。该请求不提供独立判据的运算符、阈值字段或第四个来源。
+3. 程序核对模型条件与独立判据、回放历史证据并检查留出来源。生效后才允许检索。模型没有批准入库、改分或直接激活规则的权限。
+
+上述调用沿用模型环境变量，会向已配置的服务发送相关引文、测量值和摘要，可能产生费用。每个新案例通常调用一次生成工具，每个满足条件的目标另调用一次归纳工具。调用记录、经验和提案保存在本次目录的 `experience_agent_report.json`。模型不可用时保留核验归档，未生成的经验不占常驻名额。修复配置后对相应案例运行 `learn` 即可重试。已生成的经验和已确认的提案会复用。
+
+```powershell
+python -m protocol_audit memory lessons
+python -m protocol_audit memory rules
+python -m protocol_audit learn --run '<已获准入库的运行目录>'
+python -m tools.memory_demo --agent
+```
+
+### 离线对照
 
 在项目根目录运行 `python -m tools.memory_demo`，可离线查看规则从候选到生效、角色评分分开更新和容量置换实验。脚本在独立的 `results/drem-*/` 下生成 `report.md`、`report.json` 和 SQLite 演示库。详见[经验库实现与实验说明](docs/DREM.md)。
 
@@ -136,7 +155,7 @@ $env:OPENAI_MODEL = '填写服务商提供的模型ID'
 $env:OPENAI_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'API Key' -AsSecureString)).Password
 ```
 
-运行审计。程序会将指定的小节和选中的源码片段发给配置的模型服务。修复请求还可能附带经验摘要、上次补丁与失败断言。
+运行审计。程序会将指定的小节和选中的源码片段发给配置的模型服务。修复请求还可能附带经验摘要、上次补丁与失败断言。每次成功生成候选会多发一次修后审核请求，只包含本次补丁、修改前后的同文件上下文（每版约 14,000 字符以内）、修改位置、协议名和 RFC 条款。小文件可能完整发送。
 
 ```powershell
 python -m protocol_audit review --source '.\inputs\lwip\dhcp.c' --rfc '.\inputs\rfc\rfc2131.txt' --section 4.4.5 --protocol DHCPv4
@@ -146,7 +165,7 @@ python -m protocol_audit review --source '.\inputs\lwip\dhcp.c' --rfc '.\inputs\
 
 - `audit_report.json` 记录引用的 RFC 语句、文件、行号和模型判断。无法对齐原文或源码位置的发现标成证据不足。
 - `repair_report.json` 记录候选方案和采用的经验。有可局部修改的发现时，输出 `candidate.patch` 和 `candidate/` 下的候选文件，状态为 `pending_verification`。可以在源码副本里审阅这个补丁。
-- `agent_trace.json` 记录本次模型调用及结构化结果。
+- `agent_trace.json` 记录选段、检测、修复和修后审核调用。获准入库后，经验管理调用单独记录在 `experience_agent_report.json`。
 
 每个角色默认共取至多 3 条经验和规则。按协议、章节、问题类型、RFC 正文指纹及引文筛选，再根据各角色的历史反馈排序和去重。复核清单在初始判断之后生成，修复阶段可取历史摘要和已生效的测试规律。用 `--top-k 0` 关闭检索，或用 `--top-k 1` 至 `--top-k 10` 指定上限。
 
@@ -162,11 +181,11 @@ python -m protocol_audit repair --run '<审计目录>' --finding '<发现编号>
 
 ## 3. 无标准补丁时的核验与入库
 
-核验器检查候选是否满足预先规定的行为要求，无需知道修复后的源码应该如何编写。测试方应在查看候选前确定规范判据、目标用例与正常对照。模型草拟的经验摘要只作备注，不参与判定。
+核验器检查候选是否满足预先规定的行为要求，无需知道修复后的源码应该如何编写。测试方应在查看候选前确定规范判据、目标用例与正常对照。经验管理智能体在核验与入库审核完成后工作，不参与判定。
 
 | 结果 | 解释 | 对经验库的影响 |
 | --- | --- | --- |
-| `verified` | 原版违反指定属性，候选满足该属性，回归与文件核对通过 | 达到分数线或人工批准后，才进入正式经验库、规则归纳与反馈 |
+| `verified` | 原版违反指定属性，候选满足该属性，回归与文件核对通过 | 免审或人工批准后才进入正式经验库、规则归纳与反馈 |
 | `inconclusive` | 缺少目标判据、实测值、可比报告或正常对照，或存在执行错误 | 仅留痕，不更新评分，补齐证据后可再次核验 |
 | `rejected` | 在可比较的报告中候选断言失败，或候选实测值违反已对齐的判据 | 保留失败证据，不加入正式库，若采用历史经验则记失败 |
 
@@ -176,17 +195,13 @@ python -m protocol_audit repair --run '<审计目录>' --finding '<发现编号>
 
 ### 修复置信度与人工审核
 
-生成候选时 `repair_report.json` 的 `confidence` 为 `null`。经过核验后，修复报告和 `verification_report.json` 均记录 `confidence.score`、逐项分数、阈值和限制。评分依据为可复现的测试证据，尚未通过带标签的样本校准。70 分不能解释成修复正确率 70%。模型复核意见和历史经验评分不参与打分。
+`review`、`repair`、`revise` 成功生成候选后立即触发 [修后审核 Agent](protocol_audit/patch_review.py)。它沿用已配置的模型，单独请求，不读取经验库或规则库，也不接收历史检验清单和修复理由。它检查修改后的语法、所引 RFC 的符合性和周边代码的合理性，包括接口、调用方和原有行为。每项给出通过、存疑或不通过及理由，再由同一个 Agent 给出 0–100 的总体判断。它不执行代码，也不能声称检查了不可见的其他文件。程序仍保留 Python 解析和补丁范围等基础检查。
 
-| 证据 | 分数 |
-| --- | ---: |
-| 引文对齐、文件一致 | 各 10 |
-| 规范属性与回归检查 | 各 25 |
-| 至少两个不同目标 | 10 |
-| 至少两个正常对照 | 10 |
-| 框架内置 lwIP 编译及运行 | 10 |
+`patch_review.json` 保存三项判断、评分解释和上下文是否截断。`repair_report.json` 的 `confidence` 保存原始分数、文件与原版和候选行号、规范引文及 `human_checks` 人工清单。低于 80 分、任一项存疑或不通过、模型要求复核时都进入人工流程。模型不可用或输出无效时分数为空，并附三项人工检查。分数是模型意见，未校准为正确概率。
 
-当前策略 `evidence-v1` 仅在所有强制检查通过后加总。80 分及以上自动归档，低于 80 分自动排队。证据不足不评分，应先补齐证据。测试明确拒绝记 0 分。这两类都不能人工放行。用例数量只能粗略表示测试范围，不能保证用例相互独立。
+`human-review` 可在候选刚生成时查看 `awaiting_verification` 事项。独立测试通过后，需要人工确认的进入 `pending`，此时才能提交决定。高分、三项均通过且无复核事项的候选仍须独立测试通过才能免审入库。测试失败或证据不足不能人工放行。旧报告和未生成模型补丁的离线对照保留 `evidence-v1` 计分，正常新候选使用 `patch-review-v1`。
+
+可选的 `--review-agent` 仍只复核核验材料是否齐全，与自动执行的修后审核分开记录。
 
 机器判定 `status` 和入库审核 `human_review.state` 分开保存。机器结果为 `verified` 时仍需查看审核状态。待审 `pending` 和人工拒绝 `declined` 均不会新增正式经验、生成规则或更新复用分数，核验命令退出码为 1。通过 `approved` 或免审 `not_required` 表示允许入库。历史查询 `library --status verified` 保留全部机器通过记录，包括待审、拒绝的记录。
 
@@ -247,7 +262,7 @@ python -m protocol_audit lwip-test --run '<候选所在的运行目录>' --targe
 python -m protocol_audit verify --run '<候选所在的运行目录>' --tested-file '<参测候选文件>' --baseline-junit '.\baseline.xml' --candidate-junit '.\candidate.xml' --target-test 'limit' --criteria '.\criteria.json'
 ```
 
-两版的用例 ID 集合须一致，不能新增跳过。`verify` 和 `lwip-test` 可重复使用 `--target-test` 指定多个目标。所有目标都必须从 `failure` 变为通过，原版无执行错误且至少有一个通过的正常对照，全部正常对照继续通过，候选无失败或错误。结果写入 `verification_report.json`。本例只有一个目标和一个对照，外部报告通过后仍需人工审核。
+两版的用例 ID 集合须一致，不能新增跳过。`verify` 和 `lwip-test` 可重复使用 `--target-test` 指定多个目标。所有目标都必须从 `failure` 变为通过，原版无执行错误且至少有一个通过的正常对照，全部正常对照继续通过，候选无失败或错误。结果写入 `verification_report.json`。新候选通过测试后，是否需要人工审核取决于修后审核 Agent 的评分、三项结论及复核清单。
 
 ### 检验 Agent 读取经验库和规则库
 

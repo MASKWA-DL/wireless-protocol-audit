@@ -31,6 +31,15 @@ CREATE TABLE IF NOT EXISTS rule_experiences(
     PRIMARY KEY(rule_id,evidence_id)
 );
 CREATE INDEX IF NOT EXISTS memory_origins ON rule_experiences(origin,case_id);
+CREATE TABLE IF NOT EXISTS agent_lessons(
+    case_id TEXT PRIMARY KEY REFERENCES experiences(case_id),
+    evidence_id TEXT NOT NULL REFERENCES decisions(evidence_id),
+    model TEXT NOT NULL, content TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_rules(
+    rule_id TEXT PRIMARY KEY REFERENCES rules(id), model TEXT NOT NULL,
+    evidence_ids TEXT NOT NULL, proposal TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS role_memory(
     role TEXT NOT NULL, layer TEXT NOT NULL, item TEXT NOT NULL, current_case TEXT NOT NULL,
     retrieved INTEGER DEFAULT 0, adopted INTEGER DEFAULT 0, passed INTEGER CHECK(passed IN (0,1)),
@@ -95,7 +104,7 @@ def _vote(rule, observation, report):
     return "support"
 
 
-def _derive(db, rule):
+def _derive(db, rule, proposal=None):
     """Revisit evidence predating the first seed, including contradictory prior attempts."""
     entries = db.execute("""SELECT l.origin, l.evidence_id, d.verification FROM rule_experiences l
                             JOIN decisions d ON d.evidence_id=l.evidence_id
@@ -113,7 +122,17 @@ def _derive(db, rule):
     training = list(seeds.values())
     op, ref = canonical(training[0]["op"], training[0]["value"])
     basis = "provisional"
-    if len(seeds) == MIN_TRAIN:
+    if proposal is not None:
+        # The agent supplied the predicate. Independently check all three original criteria.
+        op, ref = canonical(proposal["op"], int(proposal["reference"]))
+        if len(seeds) != MIN_TRAIN or any(
+            canonical(r["op"], r["value"]) != (op, ref)
+            or OPS[op](r["baseline"], ref) or not OPS[op](r["candidate"], ref)
+            for r in training
+        ):
+            raise ValueError("Proposed rule disagrees with independent training evidence.")
+        basis = "agent"
+    elif len(seeds) == MIN_TRAIN:
         fitted = infer(training)
         if fitted:
             op, ref, basis = fitted
@@ -146,7 +165,7 @@ def _summarize(db, rule):
     good = sorted(g["first_good"] for g in positive if g["first_good"] is not None)
     holdout = None
     state = "pending"
-    if len(good) >= MIN_TRAIN:
+    if len(good) >= MIN_TRAIN and rule["basis"] != "awaiting_agent":
         # A qualifying holdout must first appear AFTER the third seed was collected.
         end = good[MIN_TRAIN-1]
         holdout = next((g["origin"] for g in positive if g["first_seen"] > end
@@ -169,7 +188,7 @@ def _summarize(db, rule):
             save_cache(db, "rule", cache)
 
 
-def observe(db, scope, evidence_id, report):
+def observe(db, scope, evidence_id, report, *, managed=False):
     origin = report.get("source_sha256")
     if not origin:
         return  # Old records without provenance cannot provide independent support.
@@ -183,6 +202,11 @@ def observe(db, scope, evidence_id, report):
         verified = report["status"] == "verified"
         if row and verified:
             db.execute("UPDATE rules SET quote=COALESCE(quote,?) WHERE id=?", (spec["rfc_quote"], identity))
+            if managed:
+                # Reserve new groups for the agent even if its provider is offline.
+                # Never replace an existing fitted rule or silently fit a fallback.
+                db.execute("""UPDATE rules SET basis='awaiting_agent', op=NULL, reference=NULL
+                              WHERE id=? AND (basis IS NULL OR basis='provisional')""", (identity,))
         rule = db.execute("SELECT * FROM rules WHERE id=?", (identity,)).fetchone()
         vote = _vote(rule, row, report)
         added = db.execute("INSERT OR IGNORE INTO rule_experiences VALUES (?,?,?,?,?,?)",
@@ -191,6 +215,41 @@ def observe(db, scope, evidence_id, report):
             if verified and rule["basis"] in (None, "provisional"):
                 rule = _derive(db, rule)
             _summarize(db, rule)
+
+
+def training_examples(db, rule):
+    """Freeze the first three verified origins. Later examples are never in model context."""
+    rows = db.execute("""SELECT l.evidence_id, l.origin, l.case_id, d.verification,
+                                a.content, a.evidence_id AS lesson_id
+                         FROM rule_experiences l JOIN decisions d USING(evidence_id)
+                         LEFT JOIN agent_lessons a ON a.case_id=l.case_id
+                         WHERE l.rule_id=? AND l.verified=1 ORDER BY l.rowid""", (rule["id"],))
+    seeds = {}
+    for row in rows:
+        if row["origin"] in seeds:
+            continue
+        spec = json.loads(row["verification"])["specification"]
+        value = next(v for v in spec["results"] if v["test_id"] == rule["target"])
+        example = {"baseline": value["baseline"], "candidate": value["candidate"]}
+        if row["lesson_id"] == row["evidence_id"]:
+            example["experience"] = json.loads(row["content"])
+        seeds[row["origin"]] = (row["evidence_id"], example)
+        if len(seeds) == MIN_TRAIN:
+            break
+    return list(seeds.values())
+
+
+def accept_proposal(db, rule_id, seeds, proposal, model):
+    """Recheck the snapshot under a write lock, then replay votes including held-out observations."""
+    db.execute("BEGIN IMMEDIATE")
+    rule = db.execute("SELECT * FROM rules WHERE id=?", (rule_id,)).fetchone()
+    if rule["basis"] != "awaiting_agent" or training_examples(db, rule) != seeds:
+        raise ValueError("Rule or training snapshot changed during extraction.")
+    rule = _derive(db, rule, proposal)
+    db.execute("INSERT INTO agent_rules VALUES (?,?,?,?)",
+               (rule_id, model, json.dumps([key for key, _ in seeds]), json.dumps(proposal, ensure_ascii=False)))
+    _summarize(db, rule)
+    return db.execute("SELECT status FROM rules WHERE id=?", (rule_id,)).fetchone()[0]
 
 
 def rule_list(db, *, provenance=False):
@@ -203,6 +262,10 @@ def rule_list(db, *, provenance=False):
         record["scope"] = json.loads(row["scope"])
         record["resident"] = row["id"] in active
         if provenance:
+            if row["basis"] == "agent":
+                info = db.execute("SELECT * FROM agent_rules WHERE rule_id=?", (row["id"],)).fetchone()
+                record["agent"] = {"model": info["model"], "evidence_ids": json.loads(info["evidence_ids"]),
+                                   "proposal": json.loads(info["proposal"])}
             record["sources"] = [dict(s) for s in db.execute(
                 "SELECT * FROM rule_experiences WHERE rule_id=? ORDER BY rowid", (row["id"],))]
         result.append(record)

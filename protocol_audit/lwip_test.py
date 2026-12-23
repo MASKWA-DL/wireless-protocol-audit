@@ -229,5 +229,7 @@ def run_lwip_tests(
                                    targets, criteria=_criteria(spec))
             report.update(status=result["status"], reason=result["reason"], archived=result["archived"], target_test=targets[0],
                           target_tests=targets, confidence=result.get("confidence"), human_review=result["human_review"])
+            if "experience_agent" in result:
+                report["experience_agent"] = result["experience_agent"]
             write_report(out / "build_report.json", report)
     return report

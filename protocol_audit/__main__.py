@@ -10,6 +10,7 @@ from xml.etree.ElementTree import ParseError
 from .benchmark import benchmark
 from .conformance import SAMPLES
 from .experience_agent import ExperienceAgent
+from .experience_manager import learn_experience
 from .lwip_test import DEFAULT_ARCHIVE, SUITES, run_lwip_tests
 from .model_agents import ModelAgents
 from .model_client import ModelClient, ModelError
@@ -71,6 +72,8 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--review-agent", action="store_true",
                              help="ask the configured model to review evidence completeness after verification")
     advisory = commands.add_parser("review-evidence", help="review an existing verification with the model")
+    learn = commands.add_parser("learn", help="generate missing experience and retry rule extraction after admission")
+    learn.add_argument("--run", type=Path, required=True, help="directory of an admitted verified case")
     manual = commands.add_parser("human-review", help="list pending repairs, inspect one, or record a human decision")
     manual.add_argument("--run", type=Path, help="run directory to inspect or decide")
     manual.add_argument("--decision", choices=("approved", "declined"))
@@ -78,7 +81,8 @@ def main(argv: list[str] | None = None) -> int:
     manual.add_argument("--reason", default="")
     advisory.add_argument("--run", type=Path, required=True, help="review directory containing verification_report.json")
     memory = commands.add_parser("memory", help="configure or inspect role-aware memory")
-    memory.add_argument("view", choices=("stats", "rules", "roles", "events", "configure"), nargs="?", default="stats")
+    memory.add_argument("view", choices=("stats", "lessons", "rules", "roles", "events", "configure"),
+                        nargs="?", default="stats")
     memory.add_argument("--experiences", type=int, help="resident experience capacity (default 100)")
     memory.add_argument("--rules", type=int, help="resident rule capacity (default 20)")
     library = commands.add_parser("library", help="list resident verified experience records")
@@ -98,6 +102,10 @@ def main(argv: list[str] | None = None) -> int:
                     if args.run else pending_reviews(workspace))
             print(json.dumps(data, ensure_ascii=False, indent=2))
             return 0
+        if args.command == "learn":
+            result = learn_experience(workspace, args.run)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result["status"] == "completed" else 2
         if args.command == "review-evidence":
             result = review_evidence(workspace, args.run)
             print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -1,4 +1,4 @@
-"""Persist the two reports together and rank reusable repair experience."""
+"""SQLite storage and retrieval. Model work lives in experience_manager."""
 
 import hashlib
 import json
@@ -102,18 +102,23 @@ class ExperienceAgent:
         # Backfill only traceable v2 evidence. Preserve earlier reports and scores.
         for row in db.execute("SELECT * FROM experiences WHERE strategy=? ORDER BY rowid", (PROJECT_STRATEGY,)):
             scope = ExperienceScope(row["protocol"], row["rule_id"], row["problem_type"], row["model_version"])
-            memory_views.index_card(db, row["case_id"], scope, json.loads(row["repair_report"]))
+            repair = json.loads(row["repair_report"])
+            saved = db.execute("SELECT content FROM agent_lessons WHERE case_id=?", (row["case_id"],)).fetchone()
+            if repair.get("experience_mode") == "agent" and not saved:
+                continue
+            memory_views.index_card(db, row["case_id"], scope, repair, json.loads(saved[0]) if saved else None)
             admit(db, "experience", row["case_id"])
         for row in db.execute("""SELECT d.evidence_id,card,verification FROM decisions d
                                LEFT JOIN human_reviews h ON d.evidence_id=h.evidence_id
                                WHERE h.state IS NULL OR h.state='approved' ORDER BY d.rowid"""):
             info = json.loads(row["card"])
             verification = json.loads(row["verification"])
-            old = db.execute("SELECT model_version FROM experiences WHERE strategy=? AND case_id=?",
+            old = db.execute("SELECT model_version,repair_report FROM experiences WHERE strategy=? AND case_id=?",
                              (PROJECT_STRATEGY, verification["case_id"])).fetchone()
             if old and info.get("problem_type"):
                 scope = ExperienceScope(info["protocol"], info["rule_id"], info["problem_type"], old[0])
-                memory_rules.observe(db, scope, row["evidence_id"], verification)
+                managed = json.loads(old["repair_report"]).get("experience_mode") == "agent"
+                memory_rules.observe(db, scope, row["evidence_id"], verification, managed=managed)
         db.execute("""INSERT OR IGNORE INTO role_memory(role,layer,item,current_case,retrieved,adopted,passed)
                       SELECT 'repair','experience',experience_id,current_case_id,1,1,passed FROM feedback
                       JOIN experiences ON experience_id=case_id WHERE strategy=?""", (PROJECT_STRATEGY,))
@@ -132,6 +137,11 @@ class ExperienceAgent:
 
     def inspect(self, view):
         with closing(self.connect()) as db:
+            if view == "lessons":
+                active = self._resident(db)
+                return [{"case_id": row["case_id"], "evidence_id": row["evidence_id"], "model": row["model"],
+                         "resident": row["case_id"] in active, **json.loads(row["content"])}
+                        for row in db.execute("SELECT * FROM agent_lessons ORDER BY rowid DESC")]
             if view == "rules":
                 return memory_rules.rule_list(db, provenance=True)
             if view == "roles":
@@ -210,9 +220,16 @@ class ExperienceAgent:
         with closing(self.connect()) as connection:
             active = self._resident(connection)
             results = []
+            has_index = include_evidence and connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_index'").fetchone()
             for row in connection.execute(sql, args):
                 if active is None or row["case_id"] in active:
                     results.append(dict(row))
+                    if has_index:
+                        item = connection.execute("SELECT lesson FROM memory_index WHERE case_id=?",
+                                                  (row["case_id"],)).fetchone()
+                        if item and item[0]:
+                            results[-1]["lesson"] = item[0]
                     if limit is not None and len(results) >= limit:
                         break
         # 调用方请求证据时，从对应报告提取检查项和最多 240 字符的经验说明。
@@ -223,7 +240,7 @@ class ExperienceAgent:
                 row["evidence_source"] = card["source"]
                 row["verified_targets"] = card["targets"][:10]
                 row["passed_checks"] = [check["check"] for check in report["verification"]["checks"]]
-                lesson = report.get("experience_summary", {}).get("lesson")
+                lesson = row.get("lesson") or report.get("experience_summary", {}).get("lesson")
                 if lesson:
                     row["lesson"] = lesson[:240]
         return results
@@ -275,7 +292,8 @@ class ExperienceAgent:
                 return False
             if decision is not None:
                 repair["human_review"] = review_state(connection, verification)
-            memory_rules.observe(connection, scope, evidence_id, verification)
+            memory_rules.observe(connection, scope, evidence_id, verification,
+                                 managed=repair.get("experience_mode") == "agent")
             memory_views.apply_feedback(connection, repair, verification)
             if status == "inconclusive":
                 return False
@@ -305,7 +323,8 @@ class ExperienceAgent:
                  json.dumps(audit, ensure_ascii=False),
                  json.dumps({**repair, "verification": verification}, ensure_ascii=False)),
             )
-            if cursor.rowcount:
+            # Preserve the evidence archive during an outage, but publish no empty lesson.
+            if cursor.rowcount and repair.get("experience_mode") != "agent":
                 memory_views.index_card(connection, case_id, scope, {**repair, "verification": verification})
                 admit(connection, "experience", case_id)
             return cursor.rowcount == 1

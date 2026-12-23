@@ -53,12 +53,14 @@ def _matches(a, b):
     return bool(a and b and (a in b or b in a))
 
 
-def index_card(db, case, scope, report):
+def index_card(db, case, scope, report, lesson=None):
     card = report["experience_card"]
     origin = report.get("source_sha256") or report["verification"].get("source_sha256")
-    db.execute("INSERT OR IGNORE INTO memory_index VALUES (?,?,?,?,?,?,?)",
+    text = (lesson["lesson"] + " 适用限制：" + lesson["limitation"]) if lesson else card.get("model_note", "")
+    db.execute("""INSERT INTO memory_index VALUES (?,?,?,?,?,?,?)
+                  ON CONFLICT(case_id) DO UPDATE SET lesson=excluded.lesson""",
                (case, scope_key(scope), origin, card.get("rfc_quote") or "",
-                json.dumps(card["targets"][:10]), card["source"], card.get("model_note", "")[:240]))
+                json.dumps(card["targets"][:10]), card["source"], text[:240]))
 
 
 def _ranked(db, role, scope, case, origin, quote, strategy):
@@ -75,6 +77,9 @@ def _ranked(db, role, scope, case, origin, quote, strategy):
         if role == "repair":
             entry.update(op=row["op"], reference=int(row["reference"]), basis=row["basis"], support=row["support"],
                          coverage=row["coverage"], confidence=row["confidence"])
+            if row["basis"] == "agent":
+                raw = db.execute("SELECT proposal FROM agent_rules WHERE rule_id=?", (row["id"],)).fetchone()
+                entry["rationale"] = json.loads(raw[0])["reason"]
         records["rule"].append(entry)
     for row in db.execute("""
         SELECT m.* FROM memory_index m JOIN experiences e ON e.case_id=m.case_id

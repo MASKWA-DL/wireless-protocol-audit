@@ -1,4 +1,4 @@
-"""Deterministic evidence strength for repairs. No model votes or learned rule scores."""
+"""Route model-reviewed repairs, preserving legacy evidence scores for old and offline reports."""
 
 import hashlib
 import json
@@ -6,6 +6,38 @@ import json
 from .evidence import classify
 
 THRESHOLD = 80
+AXES = {"syntax": "修改后语法", "rfc": "RFC 符合性", "impact": "周边代码与原有行为"}
+VERDICTS = ("pass", "uncertain", "fail")
+POLICY = "patch-review-v1"
+MANUAL_ACTIONS = {
+    "syntax": "在项目环境解析或编译候选文件，确认修改处语法有效。",
+    "rfc": "对照所引条款，核实修改后的行为和边界值是否满足要求。",
+    "impact": "检查调用方和未修改分支，复测原先正常的用例。",
+}
+
+
+def review_confidence(review):
+    """Route the model's score verbatim. No point weights or model votes."""
+    score = review["score"]
+    if review["status"] == "completed":
+        if type(score) is not int or not 0 <= score <= 100 or set(review["checks"]) != set(AXES):
+            raise ValueError("Invalid patch review score or axes.")
+    elif review["status"] != "unavailable" or score is not None:
+        raise ValueError("Invalid patch review status.")
+    tasks = []
+    for axis, title in AXES.items():
+        check = review["checks"][axis]
+        if check["verdict"] not in VERDICTS:
+            raise ValueError("Invalid patch review verdict.")
+        if check["verdict"] != "pass" or check["check"]:
+            tasks.append({"aspect": title, "reason": check["reason"],
+                          "action": check["check"] or MANUAL_ACTIONS[axis]})
+    if review["human_check"] or (score is not None and score < THRESHOLD and not tasks):
+        tasks.append({"aspect": "综合判断", "reason": review["explanation"],
+                      "action": review["human_check"] or "对照所引条款逐行检查补丁，复测目标和正常对照。"})
+    return {"policy": POLICY, "score": score, "threshold": THRESHOLD, "reasons": [review["explanation"]],
+            "requires_human_review": score is None or score < THRESHOLD or bool(tasks),
+            "location": review["location"], "human_checks": tasks}
 
 
 def digest(value: dict) -> str:
@@ -13,6 +45,8 @@ def digest(value: dict) -> str:
 
 
 def confidence(report: dict) -> dict:
+    if "patch_review" in report:
+        return review_confidence(report["patch_review"])
     status, reason = classify(report)
     result = {"policy": "evidence-v1", "threshold": THRESHOLD, "score": None,
               "points": {}, "reasons": [reason], "requires_human_review": False}
@@ -51,17 +85,24 @@ def review_state(db, verification: dict) -> dict:
                         WHERE evidence_id=?""", (digest(verification),)).fetchone()
     if row:
         return dict(row)
+    if verification["status"] != "verified":
+        return {"state": "blocked"}
     if verification.get("confidence", {}).get("requires_human_review"):
         raise ValueError("Missing human review record. Use the original workspace and evidence.")
-    return {"state": "not_required" if verification["status"] == "verified" else "blocked"}
+    return {"state": "not_required"}
 
 
 def gate(db, audit, repair, verification, run_name, decision):
     """Gate all positive memory side effects within the archive transaction."""
+    if audit.get("patch_review_required") and "patch_review" not in verification:
+        raise ValueError("Missing required patch review.")
     calculated = confidence(verification)
+    if ("patch_review" in verification or "patch_review_sha256" in repair) and (
+            digest(verification.get("patch_review")) != repair.get("patch_review_sha256")):
+        raise ValueError("Patch review does not match the repair report.")
     if verification.get("confidence", calculated) != calculated:
         raise ValueError("Confidence does not match the verification evidence.")
-    if not calculated["requires_human_review"]:
+    if verification["status"] != "verified" or not calculated["requires_human_review"]:
         if decision is not None:
             raise ValueError("Only verified low-confidence repairs are eligible for human review.")
         return True

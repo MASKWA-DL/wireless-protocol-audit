@@ -7,6 +7,8 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .detection_agent import inspect_window
+from .confidence import digest, review_confidence
+from .patch_review import review_patch
 from .experience_agent import ExperienceAgent
 from .index_agent import select_window
 from .model_agents import ModelAgents
@@ -73,11 +75,19 @@ def _repair(
     finding = audit["findings"][number - 1]
     repair = draft_repair(workspace, run, audit["protocol"], rfc, finding, source,
                           number, agents, top_k, previous_attempt=previous)
+    extra = {}
+    if repair["status"] == "pending_verification":
+        review = review_patch(run, agents, repair, finding, source, rfc)
+        repair["patch_review_sha256"] = digest(review)
+        repair["confidence"] = review_confidence(review)
+        extra["patch_review"] = review
+    # Keep the checklist for later evidence review and feedback only.
     repair["evidence_checklist"] = audit.get("evidence_checklists", {}).get(str(number), [])
-    write_report(run / "audit_report.json", {**audit, "case_id": repair["case_id"]})
+    write_report(run / "audit_report.json", {**audit, "case_id": repair["case_id"],
+                                             "patch_review_required": bool(extra)})
     write_report(run / "repair_report.json", repair)
     return {"repair_status": repair["status"], "finding_index": number, "reason": repair["reason"],
-            "confidence": repair["confidence"]}
+            "confidence": repair["confidence"], **extra}
 
 
 def review_submission(

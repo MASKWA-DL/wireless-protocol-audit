@@ -8,10 +8,12 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from .detection_agent import citation_matches
-from .confidence import confidence, review_state
+from .confidence import confidence, review_confidence, review_state
 from .evidence import classify, evaluate_criteria, experience_card
 from .experience_agent import ExperienceScope
+from .experience_manager import after_admission
 from .pipeline import make_experience_agent, write_report
+from .patch_review import load_patch_review, REPORT
 from .submission import RfcSection, fingerprint, indexed_source, resolve_review
 
 
@@ -253,6 +255,13 @@ def verify_review(
         ],
     }
     verification["status"], verification["reason"] = classify(verification)
+    review = load_patch_review(run_path, repair)
+    if audit.get("patch_review_required") and review is None:
+        raise ValueError("Missing required patch review.")
+    if review is not None:
+        if repair["confidence"] != review_confidence(review):
+            raise ValueError("Patch review score does not match this candidate.")
+        verification["patch_review"] = review
     verification["confidence"] = confidence(verification)
     if repair["status"] == "verified":
         prior = json.loads((run_path / "verification_report.json").read_bytes())
@@ -274,19 +283,35 @@ def verify_review(
         repair["human_review"] = review_state(db, verification)
     write_report(run_path / "verification_report.json", verification)
     write_report(run_path / "repair_report.json", repair)
-    return {**verification, "human_review": repair["human_review"], "archived": archived, "path": str(run_path)}
+    return {**verification, "human_review": repair["human_review"], "archived": archived, "path": str(run_path),
+            **after_admission(workspace, run_path, repair, archived)}
 
 
 def pending_reviews(workspace: Path) -> list[dict]:
+    # Allow inspection immediately after a patch is proposed. Only the SQLite
+    # queue of independently verified cases accepts archival decisions.
+    waiting = []
+    for path in sorted((workspace / "reviews").glob("*/" + REPORT)):
+        run = path.parent
+        if not (run / "repair_report.json").is_file():
+            continue
+        repair = json.loads((run / "repair_report.json").read_bytes())
+        if repair["status"] not in ("pending_verification", "inconclusive"):
+            continue
+        score = review_confidence(load_patch_review(run, repair))
+        if score["requires_human_review"]:
+            waiting.append({"path": str(run), "case_id": repair["case_id"], "state": "awaiting_verification",
+                            "candidate_sha256": repair["candidate_sha256"], "confidence": score})
     if not (workspace / "experience.sqlite3").is_file():
-        return []
+        return waiting
     with closing(make_experience_agent(workspace).connect()) as db:
         rows = db.execute("""SELECT run_name, created_at, d.case_id, d.candidate_sha256, verification
                              FROM human_reviews h JOIN decisions d USING(evidence_id)
                              WHERE state='pending' ORDER BY h.rowid""")
         return [{"path": str(workspace / "reviews" / row["run_name"]), "case_id": row["case_id"],
                  "candidate_sha256": row["candidate_sha256"], "created_at": row["created_at"],
-                 "confidence": json.loads(row["verification"])["confidence"]} for row in rows]
+                 "state": "pending", "confidence": json.loads(row["verification"])["confidence"]}
+                for row in rows] + waiting
 
 
 def human_review(workspace: Path, run: Path, decision: str | None = None,
@@ -294,8 +319,17 @@ def human_review(workspace: Path, run: Path, decision: str | None = None,
     run = resolve_review(workspace, run)
     repair = json.loads((run / "repair_report.json").read_bytes())
     audit = json.loads((run / "audit_report.json").read_bytes())
-    report = json.loads((run / "verification_report.json").read_bytes())
     check_review_files(run, audit, repair)
+    review = load_patch_review(run, repair)
+    if review and repair["status"] == "pending_verification":
+        if decision is not None:
+            raise ValueError("Verify the candidate before deciding on admission.")
+        return {"path": str(run), "status": repair["status"], "confidence": review_confidence(review),
+                "patch_review": review, "patch": str(run / "candidate.patch"),
+                "candidate": str(run / repair["candidate_path"]), "archived": False}
+    report = json.loads((run / "verification_report.json").read_bytes())
+    if review != report.get("patch_review"):
+        raise ValueError("The patch review differs from the verified report.")
     if any(report[k] != repair[k] for k in ("case_id", "candidate_sha256", "source_sha256", "status")):
         raise ValueError("The current repair does not match the verification.")
     if (not report.get("confidence") or report["confidence"] != confidence(report)
@@ -314,4 +348,6 @@ def human_review(workspace: Path, run: Path, decision: str | None = None,
     return {"path": str(run), "file": repair["file"], "candidate_sha256": report["candidate_sha256"],
             "candidate": str(run / repair["candidate_path"]), "patch": str(run / "candidate.patch")
             if repair.get("patch_sha256") else None, "status": report["status"], "confidence": report["confidence"],
-            "specification": report["specification"], "human_review": human, "archived": archived}
+            "specification": report["specification"], "human_review": human, "archived": archived,
+            "patch_review": review,
+            **after_admission(workspace, run, repair, archived)}

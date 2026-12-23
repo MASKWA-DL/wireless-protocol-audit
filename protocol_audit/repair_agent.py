@@ -8,7 +8,6 @@ from pathlib import Path
 from .detection_agent import citation_matches
 from .experience_agent import PROJECT_STRATEGY, ExperienceAgent, ExperienceScope
 from .model_agents import ModelAgents, STRING, choice
-from .model_client import ModelError
 from .submission import RfcSection, fingerprint
 
 MAX_PATCH_LINES = 12
@@ -152,13 +151,6 @@ def draft_repair(
         store.adopt("repair", selected, case_id)
         field = "memory_rule_id" if selected in {r["id"] for r in result["matching_rules"]} else "experience_id"
         result[field] = selected
-    try:
-        result["experience_summary"] = agents.decide(
-            "experience", "Draft a short proposed lesson, conditional on the regression tests passing.",
-            {"rule_id": rfc.rule_id, "problem_type": finding["problem_type"], "observed_issue": finding["reason"],
-             "candidate_reason": suggestion["reason"]},
-            "draft_experience_note", {"lesson": STRING},
-        )
-    except ModelError as error:
-        result["experience_summary_error"] = str(error)
+    # A candidate is not a lesson. Let the manager learn only from admitted evidence.
+    result["experience_mode"] = "agent"
     return result

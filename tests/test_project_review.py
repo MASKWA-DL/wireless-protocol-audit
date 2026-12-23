@@ -52,7 +52,15 @@ class ProjectReviewTests(unittest.TestCase):
                         "decision": "candidate", "replacement": "    return 1;",
                         "reason": "satisfy the positive limit", "experience_id": "",
                     },
-                    "draft_experience_note": {"lesson": "verify the existing limit test"},
+                    "assess_patch": {
+                        "syntax": "pass", "syntax_reason": "Valid return statement.", "syntax_check": "",
+                        "rfc": "pass", "rfc_reason": "One is positive.", "rfc_check": "",
+                        "impact": "uncertain", "impact_reason": "Caller not shown.",
+                        "impact_check": "Check the expected return range at the caller.",
+                        "score": "63", "explanation": "Caller not visible.", "human_check": "",
+                    },
+                    "generate_experience": {"lesson": "Use a positive value.", "validation": "Check limit.",
+                                            "limitation": "Applies to this rule only."},
                 }
                 return {"choices": [{"message": {"tool_calls": [{
                     "type": "function", "function": {"name": tool, "arguments": json.dumps(replies[tool])},
@@ -66,6 +74,7 @@ class ProjectReviewTests(unittest.TestCase):
             self.assertEqual(source.read_text(encoding="utf-8"), SOURCE)
             self.assertFalse((workspace / "experience.sqlite3").exists())
             self.assertEqual(len(review_contexts), 4)
+            self.assertEqual(result["confidence"]["score"], 63)
             self.assertIn(RULE, review_contexts[1][1]["rfc"]["text"])
 
             candidate = path / "candidate" / source.name
@@ -108,7 +117,14 @@ class ProjectReviewTests(unittest.TestCase):
             self.assertEqual(verified["status"], "verified")
             self.assertFalse(verified["archived"])
             self.assertEqual(verified["human_review"]["state"], "pending")
-            approved = human_review(workspace, path, "approved", "test", "已核对本次正数约束和对照。")
+            self.assertEqual(verified["confidence"], result["confidence"])
+            with patch.object(ModelClient, "from_env", return_value=client), patch.object(
+                ModelClient, "send", side_effect=respond
+            ) as send:
+                approved = human_review(workspace, path, "approved", "test", "已核对本次正数约束和对照。")
+                self.assertEqual(approved["experience_agent"]["status"], "completed")
+                self.assertEqual(send.call_count, 1)
+                self.assertEqual(review_contexts[-1][0], "generate_experience")
             self.assertTrue(approved["archived"])
             self.assertFalse(verify_review(*args, criteria=criteria)["archived"])
             self.assertEqual(ExperienceAgent(workspace / "experience.sqlite3", read_only=True).count(), 1)
@@ -134,7 +150,11 @@ class ProjectReviewTests(unittest.TestCase):
             self.assertNotIn("shortlist", context)
             repair_inputs = [context for tool, context in review_contexts if tool == "propose_correction"]
             self.assertEqual(len(repair_inputs[-1]["shortlist"]), 1)
-            self.assertIn("lesson", repair_inputs[-1]["shortlist"][0])
+            self.assertIn("Use a positive value.", repair_inputs[-1]["shortlist"][0]["lesson"])
+            review_inputs = [c for tool, c in review_contexts if tool == "assess_patch"]
+            self.assertEqual(set(review_inputs[-1]), {"location", "rfc", "protocol", "original", "candidate", "diff"})
+            self.assertNotIn("Limits::positive", json.dumps(review_inputs[-1]))
+            self.assertNotIn("Use a positive value.", json.dumps(review_inputs[-1]))
 
     def test_unknown_section_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
