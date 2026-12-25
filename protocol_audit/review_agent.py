@@ -6,7 +6,6 @@ from contextlib import closing
 from pathlib import Path
 
 from .experience_agent import ExperienceAgent
-from .memory_views import read_review_memory
 from .model_agents import ModelAgents, STRING, choice
 from .model_client import ModelClient, ModelError
 from .pipeline import write_report
@@ -44,9 +43,8 @@ def review_evidence(workspace: Path, run: Path) -> dict:
     with closing(store.connect()) as db:
         if not db.execute("SELECT 1 FROM decisions WHERE evidence_id=?", (evidence_id,)).fetchone():
             raise ValueError("No matching verification record in this workspace.")
-        memory = read_review_memory(db, repair)
 
-    context = {"review_memory": memory, "current_evidence": _inventory(report)}
+    context = {"current_evidence": _inventory(report)}
     result = {"case_id": repair["case_id"], "evidence_id": evidence_id,
               "advisory_only": True, **context}
     agents = None
@@ -56,12 +54,9 @@ def review_evidence(workspace: Path, run: Path) -> dict:
             "review",
             "Review evidence completeness only. Booleans indicate availability, never test success. "
             "Check the aligned quote, both reports, paired observations for each current target and a control. "
-            "Use review_memory as optional context. Historical test names are not mandatory. "
-            "Cite one relevant memory ID if used, otherwise an empty string. "
             "Explain missing evidence in Chinese. Never judge the code, suggest a change or approve archival.",
             context, "review_evidence_completeness",
-            {"completeness": choice(["complete", "incomplete", "uncertain"]),
-             "memory_id": choice([""] + [entry["id"] for entry in memory]), "reason": STRING},
+            {"completeness": choice(["complete", "incomplete", "uncertain"]), "reason": STRING},
         )
         result["status"] = "completed"
     except ModelError as error:
@@ -70,5 +65,5 @@ def review_evidence(workspace: Path, run: Path) -> dict:
         result["trace"] = agents.report()
     path = run / "review_agent_report.json"
     write_report(path, result)
-    return {"path": str(path), "memory_count": len(memory), "status": result["status"],
+    return {"path": str(path), "status": result["status"],
             **{key: result[key] for key in ("opinion", "error") if key in result}}

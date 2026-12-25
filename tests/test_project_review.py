@@ -48,9 +48,12 @@ class ProjectReviewTests(unittest.TestCase):
                         "reason": "the function returns zero", "rfc_quote": RULE,
                         "first_line": "2", "last_line": "2",
                     },
+                    "summarize_detection_history": {
+                        "summary": "同范围历史缺陷摘要：此前确认过返回值不满足规范要求的问题，应重点检查相关边界。"
+                    },
                     "propose_correction": {
                         "decision": "candidate", "replacement": "    return 1;",
-                        "reason": "satisfy the positive limit",
+                        "reason": "satisfy the positive limit", "experience_id": "",
                     },
                     "assess_patch": {
                         "syntax": "pass", "syntax_reason": "Valid return statement.", "syntax_check": "",
@@ -76,7 +79,7 @@ class ProjectReviewTests(unittest.TestCase):
             self.assertEqual(len(review_contexts), 4)
             self.assertEqual(result["confidence"]["score"], 63)
             self.assertIn(RULE, review_contexts[1][1]["rfc"]["text"])
-            self.assertEqual(review_contexts[1][1]["detection_memory"], [])
+            self.assertEqual(review_contexts[1][1]["detection_memory"], "")
 
             candidate = path / "candidate" / source.name
             self.assertEqual(candidate.read_text(encoding="utf-8"), SOURCE.replace("return 0", "return 1"))
@@ -144,20 +147,33 @@ class ProjectReviewTests(unittest.TestCase):
             with patch.object(ModelClient, "send", side_effect=next_response):
                 second = review_submission(workspace, source, rfc, "3.2", "TestProtocol", ModelAgents(client))
             audit = json.loads((Path(second["path"]) / "audit_report.json").read_bytes())
-            checklist = audit["evidence_checklists"]["1"][0]
-            self.assertEqual(checklist["targets"], ["Limits::positive"])
-            self.assertNotIn("lesson", checklist)
+            self.assertNotIn("evidence_checklists", audit)
+            second_repair = json.loads((Path(second["path"]) / "repair_report.json").read_bytes())
+            self.assertNotIn("evidence_checklist", second_repair)
+            summary = "同范围历史缺陷摘要：此前确认过返回值不满足规范要求的问题，应重点检查相关边界。"
+            summary_input = [
+                context for tool, context in review_contexts if tool == "summarize_detection_history"
+            ][-1]
+            self.assertEqual(len(summary_input["historical_defects"]), 1)
+            self.assertEqual(summary_input["historical_defects"][0]["problem_type"], "field_handling")
+            self.assertEqual(summary_input["historical_defects"][0]["rfc_quote"], RULE)
+            self.assertEqual(summary_input["historical_defects"][0]["reason"], "the function returns zero")
+            self.assertEqual(audit["detection_memory"], summary)
+            self.assertEqual(len(audit["detection_history"]), 1)
+            self.assertEqual(audit["detection_history"][0]["reason"], "the function returns zero")
             context = [context for tool, context in review_contexts if tool == "assess_source"][-1]
             self.assertNotIn("shortlist", context)
-            self.assertEqual(context["detection_memory"], [{"evidence_source": "external", "indexed_targets": 1}])
+            self.assertEqual(context["detection_memory"], summary)
             self.assertEqual(context["detection_memory"], audit["detection_memory"])
             self.assertNotIn("Use a positive value.", json.dumps(context))
             repair_inputs = [context for tool, context in review_contexts if tool == "propose_correction"]
-            self.assertEqual(set(repair_inputs[-1]), {"protocol", "rfc", "finding", "before", "block", "after"})
+            self.assertEqual(len(repair_inputs[-1]["shortlist"]), 1)
+            self.assertIn("Use a positive value.", repair_inputs[-1]["shortlist"][0]["lesson"])
+            self.assertEqual(repair_inputs[-1]["historical_test_patterns"], [])
             self.assertNotIn("detection_memory", json.dumps(repair_inputs[-1]))
-            self.assertNotIn("Use a positive value.", json.dumps(repair_inputs[-1]))
-            self.assertFalse(any(row["role"] == "repair" for row in
-                                 ExperienceAgent(workspace / "experience.sqlite3", read_only=True).inspect("roles")))
+            roles = ExperienceAgent(workspace / "experience.sqlite3", read_only=True).inspect("roles")
+            self.assertTrue(any(row["role"] == "repair" for row in roles))
+            self.assertFalse(any(row["role"] == "review" for row in roles))
             review_inputs = [c for tool, c in review_contexts if tool == "assess_patch"]
             self.assertEqual(set(review_inputs[-1]), {"location", "rfc", "protocol", "original", "candidate", "diff"})
             self.assertNotIn("Limits::positive", json.dumps(review_inputs[-1]))
@@ -165,13 +181,13 @@ class ProjectReviewTests(unittest.TestCase):
             with patch.object(ModelClient, "send", side_effect=next_response):
                 review_submission(workspace, source, rfc, "3.2", "TestProtocol", ModelAgents(client),
                                   audit_only=True, top_k=0)
-                self.assertEqual(review_contexts[-1][1]["detection_memory"], [])
+                self.assertEqual(review_contexts[-1][1]["detection_memory"], "")
                 review_submission(workspace, source, rfc, "3.2", "Different", ModelAgents(client), audit_only=True)
-                self.assertEqual(review_contexts[-1][1]["detection_memory"], [])
+                self.assertEqual(review_contexts[-1][1]["detection_memory"], "")
             source.write_text(SOURCE, encoding="utf-8")
             with patch.object(ModelClient, "send", side_effect=respond):
                 review_submission(workspace, source, rfc, "3.2", "TestProtocol", ModelAgents(client), audit_only=True)
-                self.assertEqual(review_contexts[-1][1]["detection_memory"], [])
+                self.assertEqual(review_contexts[-1][1]["detection_memory"], "")
 
     def test_unknown_section_rejected(self):
         with tempfile.TemporaryDirectory() as temp:

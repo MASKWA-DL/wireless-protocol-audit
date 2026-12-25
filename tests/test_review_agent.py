@@ -39,9 +39,7 @@ class ReviewAgentTests(unittest.TestCase):
         context = json.loads(body["messages"][-1]["content"])
         self.contexts.append(context)
         self.assertEqual(body["tool_choice"]["function"]["name"], "review_evidence_completeness")
-        memory = context["review_memory"]
-        reply = {"completeness": "complete", "memory_id": memory[0]["id"] if memory else "",
-                 "reason": "证据字段齐全。"}
+        reply = {"completeness": "complete", "reason": "证据字段齐全。"}
         call = {"name": "review_evidence_completeness", "arguments": json.dumps(reply)}
         return {"choices": [{"message": {"tool_calls": [{"type": "function", "function": call}]}}]}
 
@@ -51,20 +49,17 @@ class ReviewAgentTests(unittest.TestCase):
             code = main(["--output", str(self.root), *args])
         return code, json.loads(output.getvalue())
 
-    def test_replay_reads_both_layers_without_changing_verdict_or_role_scores(self):
+    def test_replay_reads_current_evidence_without_changing_verdict_or_role_scores(self):
         store = ExperienceAgent(self.root / "experience.sqlite3", read_only=True)
         stats = store.inspect("roles")
         saved = (self.run / "verification_report.json").read_bytes()
         self.assertEqual(json.loads(saved)["status"], "rejected")
         code, data = self.invoke("review-evidence", "--run", str(self.run))
         self.assertEqual(code, 0)
-        self.assertEqual(data["memory_count"], 2)
+        self.assertNotIn("memory_count", data)
         context, = self.contexts
-        self.assertEqual(set(context), {"review_memory", "current_evidence"})
-        self.assertEqual({e["layer"] for e in context["review_memory"]}, {"rule", "experience"})
-        for entry in context["review_memory"]:
-            self.assertEqual(set(entry), {"layer", "id", "targets", "required_fields"})
-            self.assertEqual(entry["targets"], ["limit"])
+        self.assertEqual(set(context), {"current_evidence"})
+        self.assertNotIn("review_memory", context)
         self.assertEqual(context["current_evidence"], {
             "baseline_report": True, "candidate_report": True, "rfc_quote": True, "control": True,
             "targets": [{"test_id": "limit", "baseline": True, "candidate": True}],
@@ -72,7 +67,8 @@ class ReviewAgentTests(unittest.TestCase):
         advisory = json.loads(Path(data["path"]).read_bytes())
         self.assertTrue(advisory["advisory_only"])
         self.assertEqual(advisory["trace"]["calls"][0]["role"], "review")
-        self.assertEqual(advisory["opinion"]["memory_id"], context["review_memory"][0]["id"])
+        self.assertEqual(advisory["opinion"]["completeness"], "complete")
+        self.assertNotIn("memory_id", advisory["opinion"])
         self.assertEqual((self.run / "verification_report.json").read_bytes(), saved)
         self.assertEqual(store.inspect("roles"), stats)
 
@@ -88,17 +84,19 @@ class ReviewAgentTests(unittest.TestCase):
         self.assertFalse(self.contexts[0]["current_evidence"]["control"])
         self.assertEqual(self.contexts[0]["current_evidence"]["targets"], [])
 
-    def test_empty_memory_and_invalid_model_reference(self):
-        review_evidence(self.root, self.runs["example-1"])
-        self.assertEqual(self.contexts[0]["review_memory"], [])
+    def test_current_evidence_only_and_invalid_model_output_blocked(self):
+        result = review_evidence(self.root, self.runs["example-1"])
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(set(self.contexts[0]), {"current_evidence"})
+        self.assertNotIn("review_memory", self.contexts[0])
         self.send.side_effect = None
         self.send.return_value = {"choices": [{"message": {"tool_calls": [{
             "type": "function", "function": {"name": "review_evidence_completeness",
-                "arguments": json.dumps({"completeness": "complete", "memory_id": "foreign", "reason": ""})}
+                "arguments": json.dumps({"completeness": "maybe", "reason": "invalid"})}
         }]}}]}
         result = review_evidence(self.root, self.run)
         self.assertEqual(result["status"], "unavailable")
-        self.assertIn("memory_id", result["error"])
+        self.assertIn("allowed values", result["error"])
 
     def test_model_failure_does_not_override_verification(self):
         self.send.side_effect = ModelError("offline")
@@ -112,13 +110,7 @@ class ReviewAgentTests(unittest.TestCase):
         self.assertEqual(data["review_agent"]["status"], "unavailable")
         self.assertEqual(self.invoke("review-evidence", "--run", str(run))[0], 2)
 
-    def test_untrusted_checklist_and_modified_report_are_blocked_before_call(self):
-        path = self.run / "repair_report.json"
-        repair = json.loads(path.read_bytes())
-        repair["evidence_checklist"][0]["targets"] = ["wrong"]
-        write_report(path, repair)
-        with self.assertRaisesRegex(ValueError, "Checklist"):
-            review_evidence(self.root, self.run)
+    def test_modified_verification_report_is_blocked_before_call(self):
         path = self.run / "verification_report.json"
         report = json.loads(path.read_bytes())
         report["target_tests"] = ["different"]

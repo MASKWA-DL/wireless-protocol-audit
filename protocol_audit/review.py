@@ -11,11 +11,11 @@ from .confidence import digest, review_confidence
 from .patch_review import review_patch
 from .experience_agent import ExperienceAgent
 from .index_agent import select_window
-from .model_agents import ModelAgents
+from .model_agents import ModelAgents, STRING
 from .model_client import ModelError
 from .pipeline import DEFAULT_EXPERIENCE_LIMIT, write_report
 from .project_verification import check_review_files
-from .repair_agent import draft_repair, memory_identity, select_finding
+from .repair_agent import draft_repair, select_finding
 from .submission import (
     RfcSection, SourceWindow, build_review_index, fingerprint, indexed_source,
     read_section, read_sources, resolve_review,
@@ -58,31 +58,37 @@ def _trace(agents: ModelAgents, run: Path):
         write_report(run / "agent_trace.json", agents.report())
 
 
-def _checklist(workspace, protocol, rfc, finding, source, top_k):
-    # Generate a separate post-review checklist. It never changes the initial assessment.
-    path = workspace / "experience.sqlite3"
-    if not top_k or not path.is_file():
-        return []
-    store = ExperienceAgent(path)
-    scope, case, digest = memory_identity(protocol, rfc, finding, source)
-    return store.recall("review", scope, case, digest, finding["rfc_quote"], top_k)
+def _summarize_detection_history(agents: ModelAgents, protocol: str, rfc: RfcSection,
+                                 history: list[dict]) -> str:
+    context = {"protocol": protocol, "rfc": rfc.model_context(), "historical_defects": history}
+    reply = agents.decide(
+        "detection",
+        "Summarize the supplied confirmed historical defects from the same RFC scope into brief audit leads "
+        "for the current review. Identify recurring defect types, relevant clauses and behaviours, and note "
+        "their limits. Use only the supplied history; do not claim the current code has any of these defects, "
+        "do not propose a patch or a verification verdict, and do not copy the records verbatim. Respond in "
+        "Chinese and keep the summary concise.",
+        context, "summarize_detection_history", {"summary": STRING},
+    )
+    summary = reply["summary"].strip()
+    if not summary:
+        raise ModelError("Empty detection history summary.")
+    return summary
 
 
 def _repair(
-    run: Path, audit: dict, number: int, source: str, rfc: RfcSection,
+    workspace: Path, run: Path, audit: dict, number: int, source: str, rfc: RfcSection,
     agents: ModelAgents, top_k: int, previous: dict | None = None,
 ) -> dict:
     finding = audit["findings"][number - 1]
-    repair = draft_repair(run, audit["protocol"], rfc, finding, source, number, agents, previous_attempt=previous)
+    repair = draft_repair(workspace, run, audit["protocol"], rfc, finding, source,
+                          number, agents, top_k, previous_attempt=previous)
     extra = {}
     if repair["status"] == "pending_verification":
         review = review_patch(run, agents, repair, finding, source, rfc)
         repair["patch_review_sha256"] = digest(review)
         repair["confidence"] = review_confidence(review)
         extra["patch_review"] = review
-    # Keep the checklist for later evidence review and feedback only.
-    repair["retrieval_limit"] = top_k
-    repair["evidence_checklist"] = audit.get("evidence_checklists", {}).get(str(number), [])
     write_report(run / "audit_report.json", {**audit, "case_id": repair["case_id"],
                                              "patch_review_required": bool(extra)})
     write_report(run / "repair_report.json", repair)
@@ -101,24 +107,22 @@ def review_submission(
     library = workspace / "experience.sqlite3"
     history = []
     if top_k and library.is_file():
-        history = ExperienceAgent(library, read_only=True).detection_memory(
+        history = ExperienceAgent(library, read_only=True).detection_history(
             protocol, rfc.rule_id, fingerprint(rfc.text), {fingerprint(s) for s in sources.values()}, top_k)
     with _trace(agents, run):
+        summary = _summarize_detection_history(agents, protocol, rfc, history) if history else ""
         for _ in range(min(total, window_limit)):
             window = select_window(agents, rfc, pending)
             pending.remove(window)
-            findings.append(inspect_window(agents, rfc, window, sources[window.file], detection_memory=history))
+            findings.append(inspect_window(agents, rfc, window, sources[window.file], detection_memory=summary))
 
         audit = {
             "protocol": protocol, "rule_id": rfc.rule_id, "rfc_heading": rfc.heading,
             "rfc_source_line": rfc.line, "rfc_section_sha256": fingerprint(rfc.text),
             "coverage": {"indexed_windows": total, "reviewed_windows": len(findings)},
             "findings": findings,
-            "detection_memory": history,
-            "evidence_checklists": {
-                str(i): _checklist(workspace, protocol, rfc, row, sources[row["file"]], top_k)
-                for i, row in enumerate(findings, 1) if row["status"] == "potential_deviation"
-            },
+            "detection_memory": summary,
+            "detection_history": history,
         }
         # 先落盘审计证据，修复模型调用中断后可以从当前目录恢复。
         write_report(run / "audit_report.json", audit)
@@ -131,7 +135,7 @@ def review_submission(
         number = select_finding(findings)
         if number and not audit_only:
             original = sources[findings[number - 1]["file"]]
-            result.update(_repair(run, audit, number, original, rfc, agents, top_k))
+            result.update(_repair(workspace, run, audit, number, original, rfc, agents, top_k))
         return result
 
 
@@ -197,12 +201,9 @@ def repair_review(
     write_report(run / "submission.json", {**submission, "previous_review": str(prior)})
     write_report(run / "source_index.json", index)
     audit.pop("case_id", None)
-    audit["evidence_checklists"] = {
-        str(number): _checklist(workspace, audit["protocol"], rfc, audit["findings"][number-1], source, top_k)
-    }
     write_report(run / "audit_report.json", audit)
     with _trace(agents, run):
-        result = _repair(run, audit, number, source, rfc, agents, top_k, previous)
+        result = _repair(workspace, run, audit, number, source, rfc, agents, top_k, previous)
         return {"path": str(run), "previous_review": str(prior), **result}
 
 

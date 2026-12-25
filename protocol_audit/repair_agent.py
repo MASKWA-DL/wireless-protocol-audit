@@ -6,7 +6,7 @@ from difflib import unified_diff
 from pathlib import Path
 
 from .detection_agent import citation_matches
-from .experience_agent import PROJECT_STRATEGY, ExperienceScope
+from .experience_agent import PROJECT_STRATEGY, ExperienceAgent, ExperienceScope
 from .model_agents import ModelAgents, STRING, choice
 from .submission import RfcSection, fingerprint
 
@@ -86,8 +86,8 @@ def memory_identity(protocol, rfc, finding, source):
 
 
 def draft_repair(
-    run_path: Path, protocol: str, rfc: RfcSection,
-    finding: dict, source: str, finding_index: int, agents: ModelAgents,
+    workspace: Path, run_path: Path, protocol: str, rfc: RfcSection,
+    finding: dict, source: str, finding_index: int, agents: ModelAgents, top_k: int,
     *, previous_attempt: dict | None = None,
 ) -> dict:
     file = finding["file"]
@@ -99,17 +99,27 @@ def draft_repair(
     result = {
         "case_id": case_id, "finding_index": finding_index,
         "scope": asdict(scope), "file": file, "line_start": first, "line_end": last,
-        "status": "needs_review", "source_sha256": source_hash,
-        "rejected_candidates": [], "confidence": None,
+        "status": "needs_review", "source_sha256": source_hash, "retrieval_limit": top_k,
+        "matching_experiences": [], "rejected_candidates": [], "confidence": None,
     }
     if last - first + 1 > MAX_PATCH_LINES:
         return {**result, "reason": "The cited range needs a smaller, reviewed change."}
 
+    library = workspace / "experience.sqlite3"
+    result["matching_rules"] = []
+    if top_k and library.is_file():
+        store = ExperienceAgent(library)
+        args = scope, case_id, source_hash, finding["rfc_quote"], top_k
+        memories = store.recall("repair", *args)
+        result["matching_experiences"] = [m for m in memories if m["layer"] == "experience"]
+        result["matching_rules"] = [m for m in memories if m["layer"] == "rule"]
+    shortlist = result["matching_experiences"]
     block = "".join(lines[first - 1:last])
     context = {
         "protocol": protocol, "rfc": rfc.model_context(), "finding": finding,
         "before": "".join(lines[max(0, first - 1 - CONTEXT_LINES):first - 1])[-2400:],
         "block": block, "after": "".join(lines[last:last + CONTEXT_LINES])[:2400],
+        "shortlist": shortlist, "historical_test_patterns": result["matching_rules"],
     }
     if previous_attempt is not None:
         result["rejected_candidates"] = [
@@ -121,10 +131,12 @@ def draft_repair(
         "repair",
         "Correct only the cited block for this RFC requirement. Return raw replacement source with "
         f"indentation, at most {MAX_REPLACEMENT_LINES} lines. Do not repeat the context or a failed fix. "
-        "Use needs_review if the evidence is insufficient.",
+        "Use needs_review if the evidence is insufficient. Historical test patterns are observations only, "
+        "never requirements. Select one experience or pattern ID only if applied.",
         context, "propose_correction",
         {"decision": choice(["candidate", "needs_review"]),
-         "replacement": {"type": "string", "maxLength": MAX_REPLACEMENT_CHARS}, "reason": STRING},
+         "replacement": {"type": "string", "maxLength": MAX_REPLACEMENT_CHARS}, "reason": STRING,
+         "experience_id": choice([""] + [item["id"] for item in shortlist + result["matching_rules"]])},
     )
     result["reason"] = suggestion["reason"]
     if suggestion["decision"] == "needs_review":
@@ -133,6 +145,12 @@ def draft_repair(
         result.update(_stage_candidate(run_path, result, lines, block, suggestion["replacement"]))
     except ValueError as error:
         return {**result, "reason": str(error)}
+    selected = suggestion["experience_id"]
+    result["experience_id"] = None
+    if selected:
+        store.adopt("repair", selected, case_id)
+        field = "memory_rule_id" if selected in {r["id"] for r in result["matching_rules"]} else "experience_id"
+        result[field] = selected
     # A candidate is not a lesson. Let the manager learn only from admitted evidence.
     result["experience_mode"] = "agent"
     return result

@@ -155,7 +155,7 @@ $env:OPENAI_MODEL = '填写服务商提供的模型ID'
 $env:OPENAI_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'API Key' -AsSecureString)).Password
 ```
 
-运行审计。程序会将指定的小节和选中的源码片段发给配置的模型服务。检测请求可附带历史核验的证据来源和索引中的目标数量。修复 Agent 不读经验或规则，重试时可接收同一案例的上次补丁和失败断言。每次成功生成候选会多发一次修后审核请求，只包含本次补丁、修改前后的同文件上下文（每版约 14,000 字符以内）、修改位置、协议名和 RFC 条款。小文件可能完整发送。
+运行审计。程序会将指定的小节和选中的源码片段发给配置的模型服务。检测请求还会附带一段根据同范围历史缺陷整理的审计线索摘要；生成摘要时只使用已经准入的案例，并排除本次提交的源文件。修复请求可附带同一适用范围的经验摘要、已生效规则、上次补丁与失败断言。每次成功生成候选会多发一次修后审核请求，只包含本次补丁、修改前后的同文件上下文（每版约 14,000 字符以内）、修改位置、协议名和 RFC 条款。小文件可能完整发送。
 
 ```powershell
 python -m protocol_audit review --source '.\inputs\lwip\dhcp.c' --rfc '.\inputs\rfc\rfc2131.txt' --section 4.4.5 --protocol DHCPv4
@@ -163,11 +163,11 @@ python -m protocol_audit review --source '.\inputs\lwip\dhcp.c' --rfc '.\inputs\
 
 每次运行写入 `results/project/reviews/` 下的独立目录。默认审阅 3 个相关源码片段，可用 `--windows` 调整。审计报告记录已审阅和索引的片段数量，结论对应审阅到的范围。
 
-- `audit_report.json` 记录引用的 RFC 语句、文件、行号和模型判断。`detection_memory` 记录检测阶段看到的历史核验统计。无法对齐原文或源码位置的发现标成证据不足。
-- `repair_report.json` 记录候选方案和修后审核分数。报告中的 `evidence_checklist` 留给后续证据复核，修复与修后审核请求均不携带它。有可局部修改的发现时，输出 `candidate.patch` 和 `candidate/` 下的候选文件，状态为 `pending_verification`。
+- `audit_report.json` 记录引用的 RFC 语句、文件、行号和模型判断。`detection_memory` 保存交给检测阶段的历史缺陷线索摘要，`detection_history` 保存生成摘要所用的历史缺陷记录。无法对齐原文或源码位置的发现标成证据不足。
+- `repair_report.json` 记录候选方案、修后审核分数、匹配到的经验与规则及实际采用情况。有可局部修改的发现时，输出 `candidate.patch` 和 `candidate/` 下的候选文件，状态为 `pending_verification`。
 - `agent_trace.json` 记录选段、检测、修复和修后审核调用。获准入库后，经验管理调用单独记录在 `experience_agent_report.json`。
 
-检测 Agent 只读同协议、同章节、同 RFC 正文指纹的常驻经验统计，排除本次提交中的所有源文件。后续证据复核 Agent 仍可读取按问题类型和引文筛选的检验清单。两个视图各默认最多 3 条。用 `--top-k 0` 关闭新检索，或用 `--top-k 1` 至 `--top-k 10` 指定上限。
+检测 Agent 读取同协议、同章节、同 RFC 正文指纹的历史缺陷线索。程序先从常驻案例中筛选并排除本次提交的源文件，再将这些缺陷整理成摘要；摘要只作检查线索，不替代本次代码和 RFC 原文证据。修复 Agent 读取同一适用范围、规范原文相互包含的经验摘要和已生效规则，并按照历史反馈排序；默认最多取 3 条。用 `--top-k 0` 关闭新检索，或用 `--top-k 1` 至 `--top-k 10` 指定上限。证据复核 Agent 不读取历史经验或规则，只检查本次证据字段是否完整。
 
 ### 从已完成的审计继续修复
 
@@ -264,17 +264,17 @@ python -m protocol_audit verify --run '<候选所在的运行目录>' --tested-f
 
 两版的用例 ID 集合须一致，不能新增跳过。`verify` 和 `lwip-test` 可重复使用 `--target-test` 指定多个目标。所有目标都必须从 `failure` 变为通过，原版无执行错误且至少有一个通过的正常对照，全部正常对照继续通过，候选无失败或错误。结果写入 `verification_report.json`。新候选通过测试后，是否需要人工审核取决于修后审核 Agent 的评分、三项结论及复核清单。
 
-### 检验 Agent 读取经验库和规则库
+### 检验 Agent 检查当前证据完整性
 
-完成一次核验后，可用已有的模型配置复核证据是否齐全。下面的命令只读该案例已有的核验记录和 `review` 视图，另存一份意见。使用自定义工作区时，仍需在子命令前指定相同的 `--output`。
+完成一次核验后，可用已有的模型配置复核证据是否齐全。下面的命令只读该案例已有的核验记录和当前证据字段，不检索经验库或规则库，另存一份意见。使用自定义工作区时，仍需在子命令前指定相同的 `--output`。
 
 ```powershell
 python -m protocol_audit review-evidence --run '<已有 verification_report.json 的审计目录>'
 ```
 
-也可在原来的 `verify` 或带 `--run` 的 `lwip-test` 命令末尾加 `--review-agent`。省略此选项时核验保持离线。显式启用时会把检索过的记忆 ID、类型、测试目标、所需字段及本次证据字段的可用情况发给已配置的模型服务。源码、补丁、修复摘要、具体实测值、测试日志与最终结论不进入该请求。
+也可在原来的 `verify` 或带 `--run` 的 `lwip-test` 命令末尾加 `--review-agent`。省略此选项时核验保持离线。显式启用时只把测试目标及本次证据字段是否可用的布尔值发给已配置的模型服务。源码、补丁、修复摘要、历史经验与规则、具体实测值、测试日志与最终结论不进入该请求。
 
-报告位于审计目录中的 `review_agent_report.json`。查看 `review_memory` 可确认读取了哪些经验和规则，`opinion.memory_id` 是模型引用的条目，空字符串表示未引用。没有匹配项或此前设置了 `--top-k 0` 时，模型只检查本次证据。复核不重复累计访问或反馈。
+报告位于审计目录中的 `review_agent_report.json`，包含当前证据字段的可用情况、模型返回的 `completeness` 和 `reason`，不包含历史经验、规则或记忆引用。
 
 模型返回的 `complete`、`incomplete`、`uncertain` 仅描述证据完整性。即使测试明确失败，证据也可能齐全。模型意见不会改写独立判定、入库或评分。模型不可用时联动命令保留原核验退出码和结果，单独运行 `review-evidence` 会返回退出码 2。
 

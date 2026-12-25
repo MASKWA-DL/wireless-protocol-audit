@@ -156,8 +156,8 @@ class ExperienceAgent:
             result["rule"]["states"] = dict(db.execute("SELECT status,COUNT(*) FROM rules GROUP BY status"))
             return result
 
-    def detection_memory(self, protocol, section, version, excluded_origins, limit):
-        """Read reporting metadata only, without touching placement or legacy feedback."""
+    def detection_history(self, protocol, section, version, excluded_origins, limit):
+        """Read admitted defects in the same scope as source material for an audit-lead summary."""
         if not 0 <= limit <= 10:
             raise ValueError("Invalid detection memory budget.")
         if not limit:
@@ -167,7 +167,8 @@ class ExperienceAgent:
             if not resident:
                 return []
             rows = db.execute("""
-                SELECT e.case_id, m.origin, m.source, json_array_length(m.targets) AS target_count
+                SELECT e.case_id, e.problem_type, e.audit_report, e.repair_report,
+                       m.origin, m.source, m.quote, m.targets, m.lesson
                 FROM experiences e JOIN memory_index m USING(case_id)
                 WHERE e.strategy=? AND e.protocol=? AND e.rule_id=? AND e.model_version=?
                   AND m.origin IS NOT NULL AND m.source IN ('external','lwip')
@@ -178,7 +179,31 @@ class ExperienceAgent:
                 if row["case_id"] not in resident or row["origin"] in seen:
                     continue
                 seen.add(row["origin"])
-                result.append({"evidence_source": row["source"], "indexed_targets": row["target_count"]})
+                try:
+                    audit = json.loads(row["audit_report"])
+                    repair = json.loads(row["repair_report"])
+                    findings = audit.get("findings", [])
+                    index = repair.get("finding_index")
+                    finding = None
+                    if isinstance(index, int) and 1 <= index <= len(findings):
+                        finding = findings[index - 1]
+                    if not isinstance(finding, dict):
+                        finding = next(
+                            (item for item in findings if item.get("problem_type") == row["problem_type"]),
+                            {},
+                        )
+                    result.append({
+                        "case_id": row["case_id"],
+                        "problem_type": row["problem_type"],
+                        "rfc_quote": finding.get("rfc_quote") or row["quote"],
+                        "reason": finding.get("reason", ""),
+                        "targets": json.loads(row["targets"]),
+                        "lesson": row["lesson"],
+                        "evidence_source": row["source"],
+                    })
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    # Old migrated rows without readable audit details are not used as sources.
+                    continue
                 if len(result) == limit:
                     break
             return result

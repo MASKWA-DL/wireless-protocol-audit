@@ -56,6 +56,7 @@ class RepairAgentTests(unittest.TestCase):
             },
             "propose_correction": {
                 "decision": "candidate", "replacement": self.replacement, "reason": "positive",
+                "experience_id": "",
             },
         }
         function = {"name": name, "arguments": json.dumps(replies[name])}
@@ -191,8 +192,8 @@ class RepairAgentTests(unittest.TestCase):
         self.assertEqual([n for n, _ in self.requests], ["propose_correction", "assess_patch"])
         context = self.requests[0][1]
         self.assertEqual(context["before"] + context["block"] + context["after"], self.original)
-        self.assertNotIn("shortlist", context)
-        self.assertNotIn("historical_test_patterns", context)
+        self.assertEqual(context["shortlist"], [])
+        self.assertEqual(context["historical_test_patterns"], [])
         expected = self.original.replace("    return 0", self.replacement.replace("\n", "\r\n"))
         self.assertEqual((run / "candidate" / self.source.name).read_bytes(), expected.encode())
         self.assertEqual(self.source.read_bytes(), self.original.encode())
@@ -239,7 +240,7 @@ class RepairAgentTests(unittest.TestCase):
         self.assertEqual(got["repair_status"], "needs_review")
         feedback = self.requests[-1][1]["previous_attempt"]
         self.assertNotIn("detection_memory", json.dumps(self.requests[-1][1]))
-        self.assertNotIn("shortlist", self.requests[-1][1])
+        self.assertEqual(self.requests[-1][1]["shortlist"], [])
         self.assertEqual(feedback["candidate_failures"][0]["message"], "value out of range")
         self.assertEqual(feedback["target_test"], "target")
         self.assertNotIn("rejected_candidates", feedback)
